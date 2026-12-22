@@ -1,0 +1,5 @@
+/target
+/dist
+*.irisplugin
+.DS_Store
+Thumbs.db

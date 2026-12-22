@@ -1,0 +1,33 @@
+{
+  "id": "girigiri.player",
+  "name": "GiriGiri 播放",
+  "version": "0.1.0",
+  "api_version": "0.0.3",
+  "protocol": 2,
+  "abi": 2,
+  "author": "",
+  "description": "把 GiriGiri 番剧播放页链接（https://ani.girigirilove.com/play/27221?sourceIndex=0&episodeIndex=7）解析成真实 m3u8 流，交给 Iris 的 mpv 内核播放。",
+  "entry": "plugin.wasm",
+  "permissions": [
+    "url_resolver",
+    "net_http",
+    "notifications"
+  ],
+  "network": {
+    "net_hosts": [
+      { "host": "m3u8.girigirilove.com", "schemes": ["https"], "ports": [443] },
+      { "host": "*.girigirilove.com", "schemes": ["https"], "ports": [443] }
+    ]
+  },
+  "url_patterns": [
+    "https://ani.girigirilove.com/play/*",
+    "https://*.girigirilove.com/play/*"
+  ],
+  "commands": [
+    {
+      "id": "open",
+      "title": "GiriGiri：如何打开播放页链接",
+      "subtitle": "提示用 Iris 的 Ctrl+U 打开链接，自动解析真实 m3u8 播放"
+    }
+  ]
+}
