@@ -272,9 +272,10 @@ impl GirigiriPlugin {
                 let media = ResolvedMedia {
                     stream: StreamSpec {
                         source_id: Some("girigiri".to_string()),
-                        entry_id: Some(format!(
-                            "{}:{}:{}",
-                            job.target.vod_id, job.target.source_index, job.target.episode_index
+                        entry_id: Some(resolve::playlist_entry_id(
+                            &job.target.vod_id,
+                            job.target.source_index,
+                            job.target.episode_index,
                         )),
                         title: Some(title),
                         kind: None,
@@ -293,7 +294,11 @@ impl GirigiriPlugin {
                         audio_tracks: Vec::new(),
                         subtitles: Vec::new(),
                     },
-                    playlist: Vec::new(),
+                    playlist: resolve::extract_playlist_entries(
+                        info,
+                        job.target.source_index,
+                        &job.target.vod_id,
+                    ),
                     start_position_secs: None,
                     chapters: Vec::new(),
                     heat: Vec::new(),
@@ -324,6 +329,28 @@ impl GirigiriPlugin {
     ) -> Result<Vec<HostCommand>, ErrorCode> {
         match event {
             HostEvent::Window { body, .. } => self.on_event(host, *body),
+            HostEvent::SourceResolve {
+                request_id,
+                source_id,
+                entry_id,
+                ..
+            } => {
+                if source_id != "girigiri" {
+                    return Ok(Self::fail(
+                        request_id,
+                        SourceErrorKind::Config,
+                        format!("不支持的 GiriGiri 播放源：{source_id}"),
+                    ));
+                }
+                match resolve::parse_playlist_entry_id(&entry_id) {
+                    Some(target) => Ok(self.begin(host, request_id, target, false)),
+                    None => Ok(Self::fail(
+                        request_id,
+                        SourceErrorKind::Config,
+                        format!("无效的 GiriGiri 剧集条目：{entry_id}"),
+                    )),
+                }
+            }
             HostEvent::ResolveUrl { request_id, url } => match resolve::parse_play_url(&url) {
                 Some(target) => Ok(self.begin(host, request_id, target, false)),
                 None => Ok(Self::fail(
@@ -518,6 +545,9 @@ mod tests {
                     ),
                     other => panic!("unexpected source: {other:?}"),
                 }
+                assert_eq!(media.playlist.len(), 8);
+                assert_eq!(media.playlist[7].entry_id, "27221:0:7");
+                assert_eq!(media.playlist[7].title, "08");
             }
             other => panic!("expected a single ResolveStream, got {other:?}"),
         }
@@ -592,6 +622,37 @@ mod tests {
             other => panic!("expected one toast, got {other:?}"),
         }
         assert!(host.pop_task().is_none());
+    }
+
+    #[test]
+    fn source_resolve_fetches_the_episode_encoded_in_playlist_entry_id() {
+        let mut plugin = GirigiriPlugin::default();
+        let mut host = MockHost::default();
+        let cmds = plugin
+            .on_event(
+                &mut host,
+                scoped_event(
+                    1,
+                    Generation::default(),
+                    HostEvent::SourceResolve {
+                        request_id: Id(9),
+                        source_id: "girigiri".into(),
+                        folder_id: None,
+                        entry_id: "27221:1:7".into(),
+                        variant: None,
+                    },
+                ),
+            )
+            .unwrap();
+        assert!(cmds.is_empty());
+        let (_, task) = host.pop();
+        match task {
+            Task::HttpStart { url, method, .. } => {
+                assert_eq!(method, "GET");
+                assert_eq!(url, format!("{DETAIL_ENDPOINT}?vod_id=27221"));
+            }
+            other => panic!("expected HttpStart, got {other:?}"),
+        }
     }
 
     #[test]

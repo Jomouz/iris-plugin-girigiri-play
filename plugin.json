@@ -1,22 +1,39 @@
 {
   "id": "girigiri.player",
   "name": "GiriGiri 播放",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "api_version": "0.0.3",
   "protocol": 2,
   "abi": 2,
   "author": "",
-  "description": "把 GiriGiri 番剧播放页链接（https://ani.girigirilove.com/play/27221?sourceIndex=0&episodeIndex=7）解析成真实 m3u8 流，交给 Iris 的 mpv 内核播放。",
+  "description": "解析 GiriGiri 番剧播放页并提供原生选集列表，支持连续播放下一集。",
   "entry": "plugin.wasm",
   "permissions": [
+    "media_source",
     "url_resolver",
     "net_http",
     "notifications"
   ],
   "network": {
     "net_hosts": [
-      { "host": "m3u8.girigirilove.com", "schemes": ["https"], "ports": [443] },
-      { "host": "*.girigirilove.com", "schemes": ["https"], "ports": [443] }
+      {
+        "host": "m3u8.girigirilove.com",
+        "schemes": [
+          "https"
+        ],
+        "ports": [
+          443
+        ]
+      },
+      {
+        "host": "*.girigirilove.com",
+        "schemes": [
+          "https"
+        ],
+        "ports": [
+          443
+        ]
+      }
     ]
   },
   "url_patterns": [
@@ -29,5 +46,21 @@
       "title": "GiriGiri：如何打开播放页链接",
       "subtitle": "提示用 Iris 的 Ctrl+U 打开链接，自动解析真实 m3u8 播放"
     }
-  ]
+  ],
+  "sources": [
+    {
+      "id": "girigiri",
+      "name": "GiriGiri",
+      "subtitle": "当前番剧的剧集播放列表",
+      "supports_search": false
+    }
+  ],
+  "preset": {
+    "name": "GiriGiri 连播",
+    "description": "播放 GiriGiri 番剧时，当前集结束后自动播放下一集。",
+    "icon": "video",
+    "playback": {
+      "on_eof": "next"
+    }
+  }
 }

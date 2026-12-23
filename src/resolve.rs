@@ -1,7 +1,10 @@
 //! Pure parsing helpers: GiriGiri play-page URL → (vodId, sourceIndex, episodeIndex)
 //! and detail-API JSON → real m3u8 URL. No host calls, fully unit-testable.
 
-use iris_plugin_sdk::serde_json::Value;
+use iris_plugin_sdk::{
+    api::v2::source::PlaylistEntry,
+    serde_json::Value,
+};
 
 /// A parsed GiriGiri play page such as
 /// `https://ani.girigirilove.com/play/27221?sourceIndex=0&episodeIndex=7`.
@@ -111,6 +114,73 @@ pub fn extract_stream_url(
     Ok(url.to_string())
 }
 
+
+
+/// Stable entry id used by Iris for a GiriGiri episode in the native playlist.
+/// Format: `<vod_id>:<source_index>:<episode_index>` (all indices are 0-based).
+pub fn playlist_entry_id(vod_id: &str, source_index: usize, episode_index: usize) -> String {
+    format!("{vod_id}:{source_index}:{episode_index}")
+}
+
+/// Decode a playlist entry id back into the GiriGiri play target.
+pub fn parse_playlist_entry_id(entry_id: &str) -> Option<PlayTarget> {
+    let mut parts = entry_id.split(':');
+    let vod_id = parts.next()?;
+    let source_index = parts.next()?.parse().ok()?;
+    let episode_index = parts.next()?.parse().ok()?;
+    if parts.next().is_some()
+        || vod_id.is_empty()
+        || !vod_id.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(PlayTarget {
+        vod_id: vod_id.to_string(),
+        source_index,
+        episode_index,
+    })
+}
+
+/// Build the native Iris episode playlist for one selected playback source.
+/// The source list is deliberately not mixed: episodes from different GiriGiri
+/// mirrors may have different availability and numbering.
+pub fn extract_playlist_entries(
+    info: &Value,
+    source_index: usize,
+    vod_id: &str,
+) -> Vec<PlaylistEntry> {
+    const MAX_PLAYLIST_ENTRIES: usize = 256;
+    let raw = info
+        .get("vod_play_url")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Some(source) = raw.split("$$$").nth(source_index) else {
+        return Vec::new();
+    };
+    source
+        .split('#')
+        .filter(|item| !item.is_empty())
+        .take(MAX_PLAYLIST_ENTRIES)
+        .enumerate()
+        .map(|(episode_index, item)| {
+            let label = item
+                .rsplit_once('$')
+                .map(|(label, _)| label.trim())
+                .filter(|label| !label.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("第 {:02} 集", episode_index + 1));
+            PlaylistEntry {
+                source_id: "girigiri".to_string(),
+                entry_id: playlist_entry_id(vod_id, source_index, episode_index),
+                title: label,
+                kind: Some(iris_plugin_sdk::api::SourceEntryKind::Video),
+                duration: None,
+                subtitle: None,
+            }
+        })
+        .collect()
+}
+
 /// Best-effort source display name, e.g. `cht`, used in error messages only.
 pub fn source_name(from: &str, source_index: usize) -> String {
     from.split("$$$")
@@ -190,4 +260,26 @@ mod tests {
         assert!(extract_stream_url(&bad, 0, 0).is_err());
         assert!(extract_stream_url(&iris_plugin_sdk::serde_json::json!({}), 0, 0).is_err());
     }
+
+    #[test]
+    fn builds_native_playlist_for_only_the_selected_source() {
+        let playlist = extract_playlist_entries(&detail(), 0, "27221");
+        assert_eq!(playlist.len(), 2);
+        assert_eq!(playlist[0].source_id, "girigiri");
+        assert_eq!(playlist[0].entry_id, "27221:0:0");
+        assert_eq!(playlist[0].title, "01");
+        assert_eq!(playlist[1].entry_id, "27221:0:1");
+        assert_eq!(extract_playlist_entries(&detail(), 1, "27221").len(), 1);
+    }
+
+    #[test]
+    fn parses_native_playlist_entry_ids() {
+        let target = parse_playlist_entry_id("27221:1:7").unwrap();
+        assert_eq!(target.vod_id, "27221");
+        assert_eq!((target.source_index, target.episode_index), (1, 7));
+        assert!(parse_playlist_entry_id("27221:1").is_none());
+        assert!(parse_playlist_entry_id("27221:x:1").is_none());
+        assert!(parse_playlist_entry_id("27221:1:2:3").is_none());
+    }
+
 }
