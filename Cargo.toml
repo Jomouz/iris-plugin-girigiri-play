@@ -2,7 +2,7 @@
 
 [package]
 name = "iris-plugin-girigiri"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Resolve GiriGiri anime play-page links into real m3u8 streams inside Iris."
 license = "MIT OR Apache-2.0"
