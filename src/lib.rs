@@ -4,20 +4,25 @@
 //!   1. The host matches the link against `url_patterns` below and sends `HostEvent::ResolveUrl`.
 //!   2. The plugin asks GiriGiri's own `Vod/get_detail` endpoint for the VOD, then reads the
 //!      requested source (`sourceIndex`) and episode (`episodeIndex`, 0-based) from it.
-//!   3. The resolved m3u8 URL is answered with `HostCommand::ResolveStream`, so Iris plays it
-//!      with its bundled mpv.
+//!   3. It looks up OP/ED skip times (AniList title search → AniSkip, with TheIntroDB as a
+//!      fallback) and attaches them to `ResolvedMedia.skip` so Iris draws clickable skip ranges.
+//!   4. When `control_playback` and `read_state` are granted, `Tick` events drive one-shot
+//!      automatic seeks past each range (`SeekAbsolute` + OSD), and the episode later resolves
+//!      with a fresh playlist as before.
 //!
 //! The host only accepts a `ResolveStream` answer against the `request_id` it issued with a
 //! `ResolveUrl` request, so links are opened through Iris's own URL entry (`Ctrl+U` on Windows).
 
 mod resolve;
+mod skip;
 
 use iris_plugin_sdk::{
     api::{
+        MediaKind,
         SourceErrorKind,
         v2::{
-            ErrorCode, HostCommand, HostEvent, Id,
-            source::ResolvedMedia,
+            Capability, ErrorCode, Generation, HostCommand, HostEvent, Id,
+            source::{PlaybackSnapshot, PlaylistEntry, ResolvedMedia},
             stream::{RemoteResource, StreamSource, StreamSpec},
             task::Task,
             task_result::{HttpResult, ReadResult},
@@ -26,32 +31,111 @@ use iris_plugin_sdk::{
     client::{Host, completed},
     serde_json::Value,
     source::source_error,
-    ui::toast,
+    ui::{playback::show_osd, toast},
 };
 use std::collections::BTreeMap;
 
 /// Public detail API used by the GiriGiri web player itself.
 const DETAIL_ENDPOINT: &str = "https://m3u8.girigirilove.com/api.php/vod/get_detail";
-/// Sent with API calls so requests look like the website's own front end.
+/// Public AniList GraphQL endpoint used only to map a GiriGiri title to AniList/MAL ids.
+const ANILIST_ENDPOINT: &str = "https://graphql.anilist.co";
+/// Sent with GiriGiri API calls so requests look like the website's own front end.
 const REFERER: &str = "https://ani.girigirilove.com/";
 /// Guard against an unexpectedly huge API response; details are a few KiB in practice.
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
-/// Max simultaneous outstanding resolutions; one user opens one link at a time.
-const MAX_PENDING: usize = 4;
+/// Skip providers are best-effort; a slow provider must not stall playback for long.
+const SKIP_TIMEOUT_MS: u32 = 5_000;
+/// Max simultaneous outstanding HTTP operations; one resolve can hold a detail read plus
+/// three skip lookups (AniList, AniSkip, TheIntroDB).
+const MAX_PENDING: usize = 8;
 
-/// A URL resolution in flight.
+#[derive(Clone, Copy, Default)]
+struct Caps {
+    control_playback: bool,
+    read_state: bool,
+    notifications: bool,
+}
+
+/// What an in-flight HTTP operation is for. Each job stores its purpose so the shared
+/// response/body draining code can route the completed body without per-call closures.
+enum FetchPurpose {
+    Detail {
+        request_id: Id,
+        target: resolve::PlayTarget,
+        via_url: bool,
+    },
+    AniList {
+        job: u64,
+    },
+    AniSkip {
+        job: u64,
+    },
+    IntroDb {
+        job: u64,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum SkipSource {
+    AniSkip,
+    IntroDb,
+}
+
+/// An HTTP request in flight; `body_handle` is set once response headers arrive.
 struct Pending {
-    request_id: Id,
-    target: resolve::PlayTarget,
+    purpose: FetchPurpose,
     /// HTTP handle of the response body while it is being drained.
     body_handle: Option<Id>,
     status: u16,
     body: Vec<u8>,
 }
 
+/// A stream whose detail response has been parsed and that is waiting for skip-time lookups.
+struct ResolveJob {
+    request_id: Id,
+    target: resolve::PlayTarget,
+    via_url: bool,
+    /// Title query for AniList (`vod_sub`, falling back to `vod_name`).
+    title: String,
+    vod_name: String,
+    url: String,
+    playlist: Vec<PlaylistEntry>,
+    /// AniSkip / TheIntroDB requests still in flight.
+    lookups: usize,
+    aniskip: Vec<skip::SkipSpan>,
+    introdb: Vec<skip::SkipSpan>,
+    /// A lookup failed or timed out; the result should not be cached as definitive.
+    degraded: bool,
+}
+
+/// Skip data for the stream whose `ResolveStream` was just emitted, waiting for the
+/// host's `MediaOpened` to confirm it is actually the playing item.
+struct PendingSkip {
+    request_id: Id,
+    via_url: bool,
+    /// Expected `iris-plugin://` snapshot URI for playlist-entry playback.
+    expected_uri: Option<String>,
+    spans: Vec<skip::SkipSpan>,
+}
+
+/// Auto-skip state for the media generation the host confirmed via `MediaOpened`.
+struct ActiveSkip {
+    media: Id,
+    cursor: skip::SkipCursor,
+}
+
 #[derive(Default)]
 pub struct GirigiriPlugin {
     pending: BTreeMap<Id, Pending>,
+    jobs: BTreeMap<u64, ResolveJob>,
+    next_job: u64,
+    /// AniList title lookup results keyed by the exact search title.
+    ids_cache: BTreeMap<String, Option<skip::AniListIds>>,
+    /// Final merged skip spans keyed by `(vod_id, source_index, episode_index)`.
+    skip_cache: BTreeMap<(String, usize, usize), Vec<skip::SkipSpan>>,
+    caps: Caps,
+    pending_skip: Option<PendingSkip>,
+    active_skip: Option<ActiveSkip>,
 }
 
 impl GirigiriPlugin {
@@ -60,6 +144,7 @@ impl GirigiriPlugin {
         host: &mut impl Host,
         request_id: Id,
         target: resolve::PlayTarget,
+        via_url: bool,
         is_open_command: bool,
     ) -> Vec<HostCommand> {
         if is_open_command {
@@ -95,8 +180,11 @@ impl GirigiriPlugin {
                 self.pending.insert(
                     op,
                     Pending {
-                        request_id,
-                        target,
+                        purpose: FetchPurpose::Detail {
+                            request_id,
+                            target,
+                            via_url,
+                        },
                         body_handle: None,
                         status: 0,
                         body: Vec::new(),
@@ -145,9 +233,9 @@ impl GirigiriPlugin {
                 let Some(job) = self.pending.remove(&op) else {
                     return Ok(Vec::new());
                 };
-                Ok(Self::fail(
-                    job.request_id,
-                    SourceErrorKind::Network,
+                Ok(self.on_fetch_failed(
+                    host,
+                    job.purpose,
                     format!("读取 GiriGiri 接口响应失败：{code:?}"),
                 ))
             }
@@ -172,14 +260,29 @@ impl GirigiriPlugin {
                 if let Some(handle) = job.body_handle {
                     host.close(handle);
                 }
-                return Ok(Self::fail(
-                    job.request_id,
-                    SourceErrorKind::Network,
+                return Ok(self.on_fetch_failed(
+                    host,
+                    job.purpose,
                     format!("读取 GiriGiri 接口响应失败：{code:?}"),
                 ));
             }
         };
-        let chunk = host.take_blob(read.blob)?;
+        let chunk = match host.take_blob(read.blob) {
+            Ok(chunk) => chunk,
+            Err(code) => {
+                let Some(job) = self.pending.remove(&op) else {
+                    return Ok(Vec::new());
+                };
+                if let Some(handle) = job.body_handle {
+                    host.close(handle);
+                }
+                return Ok(self.on_fetch_failed(
+                    host,
+                    job.purpose,
+                    format!("读取 GiriGiri 接口响应失败：{code:?}"),
+                ));
+            }
+        };
         if job.body.len() + chunk.len() > MAX_BODY_BYTES {
             let Some(job) = self.pending.remove(&op) else {
                 return Ok(Vec::new());
@@ -187,9 +290,9 @@ impl GirigiriPlugin {
             if let Some(handle) = job.body_handle {
                 host.close(handle);
             }
-            return Ok(Self::fail(
-                job.request_id,
-                SourceErrorKind::Network,
+            return Ok(self.on_fetch_failed(
+                host,
+                job.purpose,
                 "GiriGiri 接口响应过大，已放弃".to_string(),
             ));
         }
@@ -214,9 +317,9 @@ impl GirigiriPlugin {
                     if let Some(handle) = job.body_handle {
                         host.close(handle);
                     }
-                    return Ok(Self::fail(
-                        job.request_id,
-                        SourceErrorKind::Network,
+                    return Ok(self.on_fetch_failed(
+                        host,
+                        job.purpose,
                         format!("读取 GiriGiri 接口响应失败：{code:?}"),
                     ));
                 }
@@ -229,22 +332,137 @@ impl GirigiriPlugin {
         if let Some(handle) = job.body_handle {
             host.close(handle);
         }
-        if job.status != 200 {
-            return Ok(Self::fail(
-                job.request_id,
-                SourceErrorKind::Network,
-                format!("GiriGiri 接口返回 HTTP {}", job.status),
-            ));
+        Ok(self.finish_fetch(host, job.purpose, job.status, job.body))
+    }
+
+    /// Route a completed body to the detail parser or one of the skip lookups.
+    fn finish_fetch(
+        &mut self,
+        host: &mut impl Host,
+        purpose: FetchPurpose,
+        status: u16,
+        body: Vec<u8>,
+    ) -> Vec<HostCommand> {
+        match purpose {
+            FetchPurpose::Detail {
+                request_id,
+                target,
+                via_url,
+            } => self.handle_detail_body(host, request_id, target, via_url, status, &body),
+            FetchPurpose::AniList { job } => {
+                let parsed = if status == 200 {
+                    iris_plugin_sdk::serde_json::from_slice::<Value>(&body).ok()
+                } else {
+                    None
+                };
+                let ids = match (&parsed, self.jobs.get(&job)) {
+                    (Some(parsed), Some(job_ref)) => skip::pick_anilist_ids(
+                        parsed,
+                        &job_ref.title,
+                        job_ref.target.episode_index + 1,
+                    ),
+                    _ => None,
+                };
+                // Only cache a clean 200 response without GraphQL errors; transport
+                // failures and malformed bodies are retried next time.
+                let clean = parsed
+                    .as_ref()
+                    .is_some_and(|value| value.get("errors").is_none());
+                self.finish_anilist(host, job, ids, clean)
+            }
+            FetchPurpose::AniSkip { job } => {
+                let spans = if status == 200 {
+                    match iris_plugin_sdk::serde_json::from_slice::<Value>(&body) {
+                        Ok(value) => skip::extract_aniskip_ranges(&value),
+                        Err(_) => {
+                            self.mark_degraded(job);
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    // 404 ("no skip times") is a definitive empty answer; anything else is not.
+                    if status != 404 {
+                        self.mark_degraded(job);
+                    }
+                    Vec::new()
+                };
+                self.finish_lookup(job, SkipSource::AniSkip, spans)
+            }
+            FetchPurpose::IntroDb { job } => {
+                let spans = if status == 200 {
+                    match iris_plugin_sdk::serde_json::from_slice::<Value>(&body) {
+                        Ok(value) => skip::extract_introdb_ranges(&value),
+                        Err(_) => {
+                            self.mark_degraded(job);
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    if status != 404 {
+                        self.mark_degraded(job);
+                    }
+                    Vec::new()
+                };
+                self.finish_lookup(job, SkipSource::IntroDb, spans)
+            }
         }
-        let text = String::from_utf8_lossy(&job.body);
+    }
+
+    /// A failed HTTP operation: detail failures become a `SourceError`, while skip
+    /// lookups degrade gracefully so playback still starts without skip marks.
+    fn on_fetch_failed(
+        &mut self,
+        host: &mut impl Host,
+        purpose: FetchPurpose,
+        message: String,
+    ) -> Vec<HostCommand> {
+        match purpose {
+            FetchPurpose::Detail { request_id, .. } => {
+                Self::fail(request_id, SourceErrorKind::Network, message)
+            }
+            FetchPurpose::AniList { job } => self.finish_anilist(host, job, None, false),
+            FetchPurpose::AniSkip { job } => {
+                self.mark_degraded(job);
+                self.finish_lookup(job, SkipSource::AniSkip, Vec::new())
+            }
+            FetchPurpose::IntroDb { job } => {
+                self.mark_degraded(job);
+                self.finish_lookup(job, SkipSource::IntroDb, Vec::new())
+            }
+        }
+    }
+
+    fn mark_degraded(&mut self, job_id: u64) {
+        if let Some(job) = self.jobs.get_mut(&job_id) {
+            job.degraded = true;
+        }
+    }
+
+    fn handle_detail_body(
+        &mut self,
+        host: &mut impl Host,
+        request_id: Id,
+        target: resolve::PlayTarget,
+        via_url: bool,
+        status: u16,
+        body: &[u8],
+    ) -> Vec<HostCommand> {
+        if status != 200 {
+            return Self::fail(
+                request_id,
+                SourceErrorKind::Network,
+                format!("GiriGiri 接口返回 HTTP {status}"),
+            );
+        }
+        let text = String::from_utf8_lossy(body);
         let parsed: Value = match iris_plugin_sdk::serde_json::from_str(&text) {
             Ok(v) => v,
             Err(_) => {
-                return Ok(Self::fail(
-                    job.request_id,
+                return Self::fail(
+                    request_id,
                     SourceErrorKind::Network,
                     "GiriGiri 接口返回的不是有效 JSON（站点可能改版或当前网络被拦截）".to_string(),
-                ));
+                );
             }
         };
         if parsed.get("code").and_then(Value::as_i64) != Some(1) {
@@ -252,71 +470,428 @@ impl GirigiriPlugin {
                 .get("msg")
                 .and_then(Value::as_str)
                 .unwrap_or("接口返回失败");
-            return Ok(Self::fail(
-                job.request_id,
+            return Self::fail(
+                request_id,
                 SourceErrorKind::NotFound,
-                format!("解析失败（vod_id={}）：{msg}", job.target.vod_id),
-            ));
+                format!("解析失败（vod_id={}）：{msg}", target.vod_id),
+            );
         }
         let info = parsed.get("info").unwrap_or(&Value::Null);
-        match resolve::extract_stream_url(info, job.target.source_index, job.target.episode_index) {
-            Ok(url) => {
-                let vod_name = info
-                    .get("vod_name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("GiriGiri");
-                let episode = job.target.episode_index + 1;
-                let title = format!("{vod_name} · 第 {episode:02} 集");
-                let media = ResolvedMedia {
-                    stream: StreamSpec {
-                        source_id: Some("girigiri".to_string()),
-                        entry_id: Some(resolve::playlist_entry_id(
-                            &job.target.vod_id,
-                            job.target.source_index,
-                            job.target.episode_index,
-                        )),
-                        title: Some(title),
-                        kind: None,
-                        is_live: false,
-                        source: StreamSource::DirectHttp {
-                            primary: RemoteResource {
-                                url,
-                                headers: Vec::new(),
-                                origin_grant: None,
-                            },
-                            fallback_urls: Vec::new(),
-                            identity: None,
-                        },
-                        variants: Vec::new(),
-                        active_variant: None,
-                        audio_tracks: Vec::new(),
-                        subtitles: Vec::new(),
-                    },
-                    playlist: resolve::extract_playlist_entries(
-                        info,
-                        job.target.source_index,
-                        &job.target.vod_id,
-                    ),
-                    start_position_secs: None,
-                    chapters: Vec::new(),
-                    heat: Vec::new(),
-                    skip: Vec::new(),
-                };
-                Ok(vec![HostCommand::ResolveStream {
-                    request_id: job.request_id,
-                    media: Box::new(media),
-                }])
-            }
+        let url = match resolve::extract_stream_url(info, target.source_index, target.episode_index)
+        {
+            Ok(url) => url,
             Err(message) => {
                 let kind = if message.contains("超出范围") || message.contains("没有可播放") {
                     SourceErrorKind::NotFound
                 } else {
                     SourceErrorKind::Config
                 };
-                Ok(Self::fail(job.request_id, kind, message))
+                return Self::fail(request_id, kind, message);
             }
+        };
+        let vod_name = info
+            .get("vod_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("GiriGiri")
+            .to_string();
+        // `vod_sub` holds the original Japanese title; AniList matches it far better
+        // than the localized `vod_name`.
+        let title = info
+            .get("vod_sub")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(vod_name.as_str())
+            .to_string();
+        let playlist = resolve::extract_playlist_entries(info, target.source_index, &target.vod_id);
+
+        let cache_key = (
+            target.vod_id.clone(),
+            target.source_index,
+            target.episode_index,
+        );
+        if let Some(spans) = self.skip_cache.get(&cache_key).cloned() {
+            let job = ResolveJob {
+                request_id,
+                target,
+                via_url,
+                title,
+                vod_name,
+                url,
+                playlist,
+                lookups: 0,
+                aniskip: Vec::new(),
+                introdb: Vec::new(),
+                degraded: false,
+            };
+            return self.emit_stream(job, spans);
+        }
+
+        self.next_job += 1;
+        let job_id = self.next_job;
+        let episode = target.episode_index + 1;
+        self.jobs.insert(
+            job_id,
+            ResolveJob {
+                request_id,
+                target,
+                via_url,
+                title: title.clone(),
+                vod_name,
+                url,
+                playlist,
+                lookups: 0,
+                aniskip: Vec::new(),
+                introdb: Vec::new(),
+                degraded: false,
+            },
+        );
+        self.begin_skip_lookup(host, job_id, &title, episode)
+    }
+
+    /// Start with an AniList title search unless the result is already cached.
+    fn begin_skip_lookup(
+        &mut self,
+        host: &mut impl Host,
+        job_id: u64,
+        title: &str,
+        episode: usize,
+    ) -> Vec<HostCommand> {
+        let title = title.trim().to_string();
+        if title.is_empty() || episode == 0 {
+            return self.complete_job(job_id);
+        }
+        if let Some(ids) = self.ids_cache.get(&title).copied() {
+            return self.start_providers(host, job_id, ids, episode);
+        }
+        let body = skip::anilist_query_body(&title);
+        let Ok(bytes) = iris_plugin_sdk::serde_json::to_vec(&body) else {
+            return self.complete_job(job_id);
+        };
+        let Ok(blob) = host.blob(&bytes) else {
+            return self.complete_job(job_id);
+        };
+        let task = Task::HttpStart {
+            method: "POST".to_string(),
+            url: ANILIST_ENDPOINT.to_string(),
+            headers: vec![
+                ("Accept".to_string(), "application/json".to_string()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            body_handle: Some(blob),
+            stream_body: false,
+            follow_redirects: true,
+            timeout_ms: Some(SKIP_TIMEOUT_MS),
+            origin_grant: None,
+        };
+        let submitted = host.submit(&task);
+        // The host copies the request body synchronously on submit, so the blob can go.
+        host.close(blob);
+        match submitted {
+            Ok(op) => {
+                self.pending.insert(
+                    op,
+                    Pending {
+                        purpose: FetchPurpose::AniList { job: job_id },
+                        body_handle: None,
+                        status: 0,
+                        body: Vec::new(),
+                    },
+                );
+                Vec::new()
+            }
+            Err(_) => self.complete_job(job_id),
+        }
+    }
+
+    fn finish_anilist(
+        &mut self,
+        host: &mut impl Host,
+        job_id: u64,
+        ids: Option<skip::AniListIds>,
+        cache: bool,
+    ) -> Vec<HostCommand> {
+        let Some((title, episode)) = self
+            .jobs
+            .get(&job_id)
+            .map(|job| (job.title.clone(), job.target.episode_index + 1))
+        else {
+            return Vec::new();
+        };
+        if cache {
+            self.ids_cache.insert(title, ids);
+        } else {
+            self.mark_degraded(job_id);
+        }
+        self.start_providers(host, job_id, ids, episode)
+    }
+
+    /// Launch AniSkip and TheIntroDB in parallel. Either may be unavailable; a job
+    /// with zero submissions completes immediately without skip ranges.
+    fn start_providers(
+        &mut self,
+        host: &mut impl Host,
+        job_id: u64,
+        ids: Option<skip::AniListIds>,
+        episode: usize,
+    ) -> Vec<HostCommand> {
+        let mut lookups = 0usize;
+        if let Some(ids) = ids {
+            if let Some(mal_id) = ids.mal_id
+                && self.submit_get(
+                    host,
+                    skip::aniskip_url(mal_id, episode),
+                    FetchPurpose::AniSkip { job: job_id },
+                )
+            {
+                lookups += 1;
+            }
+            if let Some(url) = skip::introdb_url(&ids, episode)
+                && self.submit_get(host, url, FetchPurpose::IntroDb { job: job_id })
+            {
+                lookups += 1;
+            }
+        }
+        let Some(job) = self.jobs.get_mut(&job_id) else {
+            return Vec::new();
+        };
+        job.lookups = lookups;
+        if lookups == 0 {
+            self.complete_job(job_id)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn submit_get(&mut self, host: &mut impl Host, url: String, purpose: FetchPurpose) -> bool {
+        let task = Task::HttpStart {
+            method: "GET".to_string(),
+            url,
+            headers: vec![("Accept".to_string(), "application/json".to_string())],
+            body_handle: None,
+            stream_body: false,
+            follow_redirects: true,
+            timeout_ms: Some(SKIP_TIMEOUT_MS),
+            origin_grant: None,
+        };
+        match host.submit(&task) {
+            Ok(op) => {
+                self.pending.insert(
+                    op,
+                    Pending {
+                        purpose,
+                        body_handle: None,
+                        status: 0,
+                        body: Vec::new(),
+                    },
+                );
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn finish_lookup(
+        &mut self,
+        job_id: u64,
+        source: SkipSource,
+        spans: Vec<skip::SkipSpan>,
+    ) -> Vec<HostCommand> {
+        let ready = match self.jobs.get_mut(&job_id) {
+            Some(job) => {
+                match source {
+                    SkipSource::AniSkip => job.aniskip = spans,
+                    SkipSource::IntroDb => job.introdb = spans,
+                }
+                job.lookups = job.lookups.saturating_sub(1);
+                job.lookups == 0
+            }
+            None => return Vec::new(),
+        };
+        if ready {
+            self.complete_job(job_id)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn complete_job(&mut self, job_id: u64) -> Vec<HostCommand> {
+        let Some(job) = self.jobs.remove(&job_id) else {
+            return Vec::new();
+        };
+        let spans = skip::merge_ranges(job.aniskip.clone(), job.introdb.clone());
+        if !job.degraded {
+            self.skip_cache.insert(
+                (
+                    job.target.vod_id.clone(),
+                    job.target.source_index,
+                    job.target.episode_index,
+                ),
+                spans.clone(),
+            );
+        }
+        self.emit_stream(job, spans)
+    }
+
+    fn emit_stream(&mut self, job: ResolveJob, spans: Vec<skip::SkipSpan>) -> Vec<HostCommand> {
+        let episode = job.target.episode_index + 1;
+        let title = format!("{} · 第 {:02} 集", job.vod_name, episode);
+        let entry_id = resolve::playlist_entry_id(
+            &job.target.vod_id,
+            job.target.source_index,
+            job.target.episode_index,
+        );
+        let media = ResolvedMedia {
+            stream: StreamSpec {
+                source_id: Some("girigiri".to_string()),
+                entry_id: Some(entry_id.clone()),
+                title: Some(title),
+                kind: None,
+                is_live: false,
+                source: StreamSource::DirectHttp {
+                    primary: RemoteResource {
+                        url: job.url,
+                        headers: Vec::new(),
+                        origin_grant: None,
+                    },
+                    fallback_urls: Vec::new(),
+                    identity: None,
+                },
+                variants: Vec::new(),
+                active_variant: None,
+                audio_tracks: Vec::new(),
+                subtitles: Vec::new(),
+            },
+            playlist: job.playlist,
+            start_position_secs: None,
+            chapters: Vec::new(),
+            heat: Vec::new(),
+            skip: skip::to_skip_ranges(&spans),
+        };
+        // A new stream invalidates any skip cursor from the previous one. Bind the new
+        // data only when the host announces this exact item via `MediaOpened`.
+        self.active_skip = None;
+        self.pending_skip = if spans.is_empty() {
+            None
+        } else {
+            let expected_uri = if job.via_url {
+                None
+            } else {
+                Some(format!(
+                    "iris-plugin://girigiri.player/girigiri/{}",
+                    entry_id.replace(':', "%3A")
+                ))
+            };
+            Some(PendingSkip {
+                request_id: job.request_id,
+                via_url: job.via_url,
+                expected_uri,
+                spans,
+            })
+        };
+        vec![HostCommand::ResolveStream {
+            request_id: job.request_id,
+            media: Box::new(media),
+        }]
+    }
+
+    fn on_media_opened(&mut self, generation: Generation, snapshot: PlaybackSnapshot) {
+        if snapshot.kind != Some(MediaKind::Video) {
+            self.pending_skip = None;
+            self.active_skip = None;
+            return;
+        }
+        if let Some(pending) = self.pending_skip.take() {
+            let matches = match (&snapshot.uri, &pending.expected_uri) {
+                (Some(uri), Some(expected)) => uri == expected,
+                (None, None) => true,
+                // A URL-resolved stream plays with a private identity, so the host hides its URI.
+                (None, Some(_)) => pending.via_url,
+                _ => false,
+            };
+            if matches {
+                self.active_skip = if pending.spans.is_empty() {
+                    None
+                } else {
+                    Some(ActiveSkip {
+                        media: generation.media,
+                        cursor: skip::SkipCursor::new(pending.spans),
+                    })
+                };
+                return;
+            }
+        }
+        // Some other media opened: never apply stale GiriGiri skip data to it.
+        self.active_skip = None;
+    }
+
+    fn on_tick(
+        &mut self,
+        generation: Generation,
+        position: f64,
+        duration: f64,
+        paused: bool,
+    ) -> Vec<HostCommand> {
+        if paused || !self.caps.control_playback || !self.caps.read_state {
+            return Vec::new();
+        }
+        let Some(active) = self.active_skip.as_mut() else {
+            return Vec::new();
+        };
+        if active.media != generation.media {
+            return Vec::new();
+        }
+        let Some(decision) = active.cursor.tick(position, duration) else {
+            return Vec::new();
+        };
+        let mut commands = Vec::with_capacity(2);
+        commands.push(HostCommand::SeekAbsolute {
+            seconds: decision.target_secs,
+        });
+        if self.caps.notifications {
+            commands.push(show_osd(format!("已跳过 {}", decision.label)));
+        }
+        commands
+    }
+
+    fn cancel_request(&mut self, host: &mut impl Host, request_id: Id) {
+        let job_ids: Vec<u64> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.request_id == request_id)
+            .map(|(id, _)| *id)
+            .collect();
+        for job_id in &job_ids {
+            self.jobs.remove(job_id);
+        }
+        let ops: Vec<Id> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| match &pending.purpose {
+                FetchPurpose::Detail {
+                    request_id: req, ..
+                } => *req == request_id,
+                FetchPurpose::AniList { job }
+                | FetchPurpose::AniSkip { job }
+                | FetchPurpose::IntroDb { job } => job_ids.contains(job),
+            })
+            .map(|(op, _)| *op)
+            .collect();
+        for op in ops {
+            if let Some(job) = self.pending.remove(&op)
+                && let Some(handle) = job.body_handle
+            {
+                host.close(handle);
+            }
+        }
+        if self
+            .pending_skip
+            .as_ref()
+            .is_some_and(|pending| pending.request_id == request_id)
+        {
+            self.pending_skip = None;
         }
     }
 
@@ -329,6 +904,14 @@ impl GirigiriPlugin {
     ) -> Result<Vec<HostCommand>, ErrorCode> {
         match event {
             HostEvent::Window { body, .. } => self.on_event(host, *body),
+            HostEvent::Init { capabilities, .. } => {
+                self.caps = Caps {
+                    control_playback: capabilities.contains(&Capability::ControlPlayback),
+                    read_state: capabilities.contains(&Capability::ReadState),
+                    notifications: capabilities.contains(&Capability::Notifications),
+                };
+                Ok(Vec::new())
+            }
             HostEvent::SourceResolve {
                 request_id,
                 source_id,
@@ -343,7 +926,7 @@ impl GirigiriPlugin {
                     ));
                 }
                 match resolve::parse_playlist_entry_id(&entry_id) {
-                    Some(target) => Ok(self.begin(host, request_id, target, false)),
+                    Some(target) => Ok(self.begin(host, request_id, target, false, false)),
                     None => Ok(Self::fail(
                         request_id,
                         SourceErrorKind::Config,
@@ -352,7 +935,7 @@ impl GirigiriPlugin {
                 }
             }
             HostEvent::ResolveUrl { request_id, url } => match resolve::parse_play_url(&url) {
-                Some(target) => Ok(self.begin(host, request_id, target, false)),
+                Some(target) => Ok(self.begin(host, request_id, target, true, false)),
                 None => Ok(Self::fail(
                     request_id,
                     SourceErrorKind::Config,
@@ -366,21 +949,28 @@ impl GirigiriPlugin {
                     vod_id: String::new(),
                     source_index: 0,
                     episode_index: 0,
-                }, true))
+                }, true, true))
+            }
+            HostEvent::MediaOpened {
+                generation,
+                snapshot,
+            } => {
+                self.on_media_opened(generation, snapshot);
+                Ok(Vec::new())
+            }
+            HostEvent::Tick {
+                generation,
+                position,
+                duration,
+                paused,
+            } => Ok(self.on_tick(generation, position, duration, paused)),
+            HostEvent::MediaClosed { .. } | HostEvent::WindowClosed { .. } => {
+                self.pending_skip = None;
+                self.active_skip = None;
+                Ok(Vec::new())
             }
             HostEvent::RequestCancelled { request_id } => {
-                if let Some((op, _)) = self
-                    .pending
-                    .iter()
-                    .find(|(_, pending)| pending.request_id == request_id)
-                {
-                    let op = *op;
-                    if let Some(job) = self.pending.remove(&op) {
-                        if let Some(handle) = job.body_handle {
-                            host.close(handle);
-                        }
-                    }
-                }
+                self.cancel_request(host, request_id);
                 Ok(Vec::new())
             }
             HostEvent::Completed {
@@ -403,9 +993,9 @@ impl GirigiriPlugin {
                     Ok(HttpResult::Upload { stream_handle, .. }) => {
                         host.close(stream_handle);
                         if let Some(job) = self.pending.remove(&operation_id) {
-                            Ok(Self::fail(
-                                job.request_id,
-                                SourceErrorKind::Network,
+                            Ok(self.on_fetch_failed(
+                                host,
+                                job.purpose,
                                 "提交 GiriGiri 请求失败".to_string(),
                             ))
                         } else {
@@ -414,9 +1004,9 @@ impl GirigiriPlugin {
                     }
                     Err(code) => {
                         if let Some(job) = self.pending.remove(&operation_id) {
-                            Ok(Self::fail(
-                                job.request_id,
-                                SourceErrorKind::Network,
+                            Ok(self.on_fetch_failed(
+                                host,
+                                job.purpose,
                                 format!(
                                     "请求 GiriGiri 接口失败：{code:?}（请确认插件已获授网络权限）"
                                 ),
@@ -429,6 +1019,11 @@ impl GirigiriPlugin {
             }
             HostEvent::Shutdown => {
                 self.pending.clear();
+                self.jobs.clear();
+                self.ids_cache.clear();
+                self.skip_cache.clear();
+                self.pending_skip = None;
+                self.active_skip = None;
                 Ok(Vec::new())
             }
             _ => Ok(Vec::new()),
@@ -446,7 +1041,7 @@ mod tests {
     use super::*;
     use iris_plugin_sdk::{
         api::v2::{
-            Generation,
+            Generation, Role,
             task_result::HttpResult,
         },
         serde_json::to_value,
@@ -455,6 +1050,16 @@ mod tests {
 
     const DETAIL_JSON: &str = r#"{"code":1,"msg":"获取成功","info":{"vod_id":27221,"vod_name":"测试番剧","vod_play_from":"cht$$$chs","vod_play_url":"01$https://akua.girigirilove.com/a/01/playlist.m3u8#02$https://akua.girigirilove.com/a/02/playlist.m3u8#03$https://akua.girigirilove.com/a/03/playlist.m3u8#04$https://akua.girigirilove.com/a/04/playlist.m3u8#05$https://akua.girigirilove.com/a/05/playlist.m3u8#06$https://akua.girigirilove.com/a/06/playlist.m3u8#07$https://akua.girigirilove.com/a/07/playlist.m3u8#08$https://akua.girigirilove.com/a/08/playlist.m3u8#$$$01$https://akua.girigirilove.com/b/01/playlist.m3u8#"}}"#;
 
+    const DETAIL_JSON_SKIP: &str = r#"{"code":1,"msg":"获取成功","info":{"vod_id":27221,"vod_name":"测试番剧","vod_sub":"どうも、好きな人に惚れ薬を依頼された魔女です。","vod_play_from":"cht","vod_play_url":"01$https://akua.girigirilove.com/a/01/playlist.m3u8#02$https://akua.girigirilove.com/a/02/playlist.m3u8"}}"#;
+
+    const ANILIST_HIT: &str = r#"{"data":{"Page":{"media":[{"id":207191,"idMal":63409,"episodes":12,"format":"TV","title":{"native":"どうも、好きな人に惚れ薬を依頼された魔女です。","romaji":"Doumo, Suki na Hito ni Horegusuri wo Irai Sareta Majo desu.","english":null}}]}}}"#;
+
+    const ANISKIP_OP_ONLY: &str = r#"{"found":true,"results":[{"interval":{"startTime":248.999,"endTime":337.212},"skipType":"op","skipId":"op","episodeLength":1420.109}]}"#;
+
+    const ANISKIP_BOTH: &str = r#"{"found":true,"results":[{"interval":{"startTime":248.999,"endTime":337.212},"skipType":"op","skipId":"op","episodeLength":1420.109},{"interval":{"startTime":1330.372,"endTime":1419.67},"skipType":"ed","skipId":"ed","episodeLength":1420.109}]}"#;
+
+    const INTRODB_BODY: &str = r#"{"intro":[{"start_ms":247628,"end_ms":337011}],"credits":[{"start_ms":1330057,"end_ms":null}]}"#;
+
     fn resolve(url: &str) -> HostEvent<Value> {
         HostEvent::ResolveUrl {
             request_id: Id(9),
@@ -462,9 +1067,137 @@ mod tests {
         }
     }
 
-    /// Drive the plugin through a full HTTP round trip, returning the commands produced
-    /// when the body finishes. This mirrors the real host: HttpStart → Completed(Response)
-    /// → HttpRead → Completed(ReadResult) → ResolveStream.
+    fn init_with(capabilities: &[Capability]) -> HostEvent<Value> {
+        HostEvent::Init {
+            protocol: 2,
+            abi: 2,
+            api_version: "0.0.3".into(),
+            host_version: "0.0.43".into(),
+            role: Role::Control,
+            generation: Generation::default(),
+            capabilities: capabilities.iter().copied().collect(),
+            snapshot: None,
+        }
+    }
+
+    /// Answer the current HTTP operation with headers plus one complete body chunk,
+    /// returning the commands produced when the body finishes.
+    fn drive_response(
+        plugin: &mut GirigiriPlugin,
+        host: &mut MockHost,
+        tasks: &mut Vec<Task>,
+        op: Id,
+        status: u16,
+        body: &str,
+    ) -> Vec<HostCommand> {
+        let response = HttpResult::Response {
+            stream_handle: Id(900),
+            status,
+            url: "https://example.invalid/".to_string(),
+            headers: Vec::new(),
+            written: None,
+        };
+        let cmds = plugin
+            .on_event(
+                host,
+                scoped_event(
+                    1,
+                    Generation::default(),
+                    completed_ok(op, to_value(&response).unwrap()),
+                ),
+            )
+            .unwrap();
+        assert!(cmds.is_empty());
+        let (read_op, read_task) = host.pop();
+        tasks.push(read_task.clone());
+        assert!(matches!(read_task, Task::HttpRead { handle, .. } if handle == Id(900)));
+        let blob = host.blob(body.as_bytes()).unwrap();
+        let read = ReadResult {
+            eof: true,
+            text: Some(true),
+            blob,
+        };
+        plugin
+            .on_event(
+                host,
+                scoped_event(
+                    1,
+                    Generation::default(),
+                    completed_ok(read_op, to_value(&read).unwrap()),
+                ),
+            )
+            .unwrap()
+    }
+
+    /// Drive the AniList search with no matching entry so the skip lookup ends
+    /// immediately; returns the final commands (normally the `ResolveStream`).
+    fn finish_without_skip(
+        plugin: &mut GirigiriPlugin,
+        host: &mut MockHost,
+        tasks: &mut Vec<Task>,
+        detail_op: Id,
+        detail_body: &str,
+    ) -> Vec<HostCommand> {
+        let cmds = drive_response(plugin, host, tasks, detail_op, 200, detail_body);
+        if !cmds.is_empty() {
+            return cmds;
+        }
+        let (al_op, al_task) = host.pop();
+        tasks.push(al_task.clone());
+        match &al_task {
+            Task::HttpStart {
+                url,
+                method,
+                body_handle,
+                ..
+            } => {
+                assert_eq!(method, "POST");
+                assert_eq!(url, ANILIST_ENDPOINT);
+                assert!(body_handle.is_some());
+                assert!(host.blobs.is_empty(), "request body blob must be closed after submit");
+            }
+            other => panic!("unexpected AniList task: {other:?}"),
+        }
+        drive_response(
+            plugin,
+            host,
+            tasks,
+            al_op,
+            200,
+            r#"{"data":{"Page":{"media":[]}}}"#,
+        )
+    }
+
+    /// Drive a full resolve through AniSkip (both OP and ED) with TheIntroDB also
+    /// answering, returning the final commands.
+    fn finish_with_skip(
+        plugin: &mut GirigiriPlugin,
+        host: &mut MockHost,
+        tasks: &mut Vec<Task>,
+        detail_op: Id,
+        detail_body: &str,
+    ) -> Vec<HostCommand> {
+        let cmds = drive_response(plugin, host, tasks, detail_op, 200, detail_body);
+        assert!(cmds.is_empty());
+        let (al_op, al_task) = host.pop();
+        tasks.push(al_task.clone());
+        assert!(matches!(&al_task, Task::HttpStart { url, method, .. } if method == "POST" && url == ANILIST_ENDPOINT));
+        let cmds = drive_response(plugin, host, tasks, al_op, 200, ANILIST_HIT);
+        assert!(cmds.is_empty(), "must wait for skip providers");
+        let (ani_op, ani_task) = host.pop();
+        let (intro_op, intro_task) = host.pop();
+        tasks.push(ani_task.clone());
+        tasks.push(intro_task.clone());
+        assert!(matches!(&ani_task, Task::HttpStart { url, method, .. } if method == "GET" && url.starts_with("https://api.aniskip.com/v2/skip-times/63409/1?")));
+        assert!(matches!(&intro_task, Task::HttpStart { url, method, .. } if method == "GET" && url == "https://api.theintrodb.org/v4/media?mal_id=63409&episode=1"));
+        let cmds = drive_response(plugin, host, tasks, intro_op, 200, INTRODB_BODY);
+        assert!(cmds.is_empty());
+        drive_response(plugin, host, tasks, ani_op, 200, ANISKIP_BOTH)
+    }
+
+    /// Drive the plugin through a full HTTP round trip (detail → AniList), returning the
+    /// commands produced once the body finishes. This mirrors the real host:
+    /// HttpStart → Completed(Response) → HttpRead → Completed(ReadResult) → ResolveStream.
     fn resolve_with_body(url: &str, body: &str) -> (Vec<HostCommand>, Vec<Task>) {
         let mut plugin = GirigiriPlugin::default();
         let mut host = MockHost::default();
@@ -485,44 +1218,7 @@ mod tests {
             }
             other => panic!("unexpected task: {other:?}"),
         }
-        let response = HttpResult::Response {
-            stream_handle: Id(50),
-            status: 200,
-            url: DETAIL_ENDPOINT.to_string(),
-            headers: Vec::new(),
-            written: None,
-        };
-        let cmds = plugin
-            .on_event(
-                &mut host,
-                scoped_event(
-                    1,
-                    Generation::default(),
-                    completed_ok(start_op, to_value(&response).unwrap()),
-                ),
-            )
-            .unwrap();
-        assert!(cmds.is_empty());
-        let (read_op, read_task) = host.pop();
-        tasks.push(read_task.clone());
-        assert!(matches!(read_task, Task::HttpRead { handle, .. } if handle == Id(50)));
-        let blob = host.blob(body.as_bytes()).unwrap();
-        let read = ReadResult {
-            eof: true,
-            text: Some(true),
-            blob,
-        };
-        let cmds = plugin
-            .on_event(
-                &mut host,
-                scoped_event(
-                    1,
-                    Generation::default(),
-                    completed_ok(read_op, to_value(&read).unwrap()),
-                ),
-            )
-            .unwrap();
-        assert!(host.closed.contains(&Id(50)), "response body handle must be closed");
+        let cmds = finish_without_skip(&mut plugin, &mut host, &mut tasks, start_op, body);
         (cmds, tasks)
     }
 
@@ -532,7 +1228,7 @@ mod tests {
             "https://ani.girigirilove.com/play/27221?sourceIndex=0&episodeIndex=7",
             DETAIL_JSON,
         );
-        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks.len(), 4);
         match cmds.as_slice() {
             [HostCommand::ResolveStream { request_id, media }] => {
                 assert_eq!(*request_id, Id(9), "must answer the host's request id");
@@ -548,6 +1244,7 @@ mod tests {
                 assert_eq!(media.playlist.len(), 8);
                 assert_eq!(media.playlist[7].entry_id, "27221:0:7");
                 assert_eq!(media.playlist[7].title, "08");
+                assert!(media.skip.is_empty(), "empty AniList match must add no skip ranges");
             }
             other => panic!("expected a single ResolveStream, got {other:?}"),
         }
@@ -601,6 +1298,371 @@ mod tests {
             }
             other => panic!("expected SourceError, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn fetches_skip_times_from_aniskip_with_theintrodb_ed_fallback() {
+        let mut plugin = GirigiriPlugin::default();
+        let mut host = MockHost::default();
+        let mut tasks = Vec::new();
+        plugin
+            .on_event(
+                &mut host,
+                scoped_event(
+                    1,
+                    Generation::default(),
+                    resolve("https://ani.girigirilove.com/play/27221?sourceIndex=0&episodeIndex=0"),
+                ),
+            )
+            .unwrap();
+        let (detail_op, _) = host.pop();
+        // Detail body → AniList search.
+        let cmds = drive_response(&mut plugin, &mut host, &mut tasks, detail_op, 200, DETAIL_JSON_SKIP);
+        assert!(cmds.is_empty());
+        let (al_op, al_task) = host.pop();
+        tasks.push(al_task.clone());
+        assert!(matches!(&al_task, Task::HttpStart { url, method, body_handle: Some(_), .. } if method == "POST" && url == ANILIST_ENDPOINT));
+        // AniList hit → AniSkip and TheIntroDB are requested in parallel.
+        let cmds = drive_response(&mut plugin, &mut host, &mut tasks, al_op, 200, ANILIST_HIT);
+        assert!(cmds.is_empty());
+        let (ani_op, ani_task) = host.pop();
+        let (intro_op, intro_task) = host.pop();
+        assert!(matches!(&ani_task, Task::HttpStart { url, method, .. } if method == "GET" && url.starts_with("https://api.aniskip.com/v2/skip-times/63409/1?")));
+        assert!(matches!(&intro_task, Task::HttpStart { url, method, .. } if method == "GET" && url == "https://api.theintrodb.org/v4/media?mal_id=63409&episode=1"));
+        // TheIntroDB answers first: no stream yet while AniSkip is pending.
+        let cmds = drive_response(&mut plugin, &mut host, &mut tasks, intro_op, 200, INTRODB_BODY);
+        assert!(cmds.is_empty());
+        // AniSkip supplies OP only, so ED comes from TheIntroDB's open-ended credits.
+        let cmds = drive_response(&mut plugin, &mut host, &mut tasks, ani_op, 200, ANISKIP_OP_ONLY);
+        match cmds.as_slice() {
+            [HostCommand::ResolveStream { request_id, media }] => {
+                assert_eq!(*request_id, Id(9));
+                assert_eq!(media.skip.len(), 2);
+                assert_eq!(media.skip[0].label, "OP");
+                assert_eq!((media.skip[0].start_ms.0, media.skip[0].end_ms.0), (248_999, 337_212));
+                assert_eq!(media.skip[1].label, "ED");
+                assert_eq!(
+                    (media.skip[1].start_ms.0, media.skip[1].end_ms.0),
+                    (1_330_057, super::skip::OPEN_END_MS)
+                );
+            }
+            other => panic!("expected ResolveStream, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn skip_lookup_failure_still_resolves_the_stream() {
+        let mut plugin = GirigiriPlugin::default();
+        let mut host = MockHost::default();
+        let mut tasks = Vec::new();
+        plugin
+            .on_event(
+                &mut host,
+                scoped_event(
+                    1,
+                    Generation::default(),
+                    resolve("https://ani.girigirilove.com/play/27221?sourceIndex=0&episodeIndex=0"),
+                ),
+            )
+            .unwrap();
+        let (detail_op, _) = host.pop();
+        let cmds = drive_response(&mut plugin, &mut host, &mut tasks, detail_op, 200, DETAIL_JSON_SKIP);
+        assert!(cmds.is_empty());
+        let (al_op, _) = host.pop();
+        // AniList HTTP error → fall back to no skip ranges and emit ResolveStream.
+        let cmds = drive_response(&mut plugin, &mut host, &mut tasks, al_op, 500, "error");
+        match cmds.as_slice() {
+            [HostCommand::ResolveStream { request_id, media }] => {
+                assert_eq!(*request_id, Id(9));
+                assert!(media.skip.is_empty());
+                assert!(plugin.pending.is_empty());
+                assert!(plugin.jobs.is_empty());
+            }
+            other => panic!("expected ResolveStream, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn opened_stream_auto_skips_each_range_once_and_never_while_paused() {
+        let mut plugin = GirigiriPlugin::default();
+        let mut host = MockHost::default();
+        let mut tasks = Vec::new();
+        // Grant auto-skip capabilities before any playback event.
+        plugin
+            .on_event(
+                &mut host,
+                init_with(&[
+                    Capability::ControlPlayback,
+                    Capability::ReadState,
+                    Capability::Notifications,
+                ]),
+            )
+            .unwrap();
+        plugin
+            .on_event(
+                &mut host,
+                scoped_event(
+                    1,
+                    Generation::default(),
+                    resolve("https://ani.girigirilove.com/play/27221?sourceIndex=0&episodeIndex=0"),
+                ),
+            )
+            .unwrap();
+        let (detail_op, _) = host.pop();
+        let cmds = finish_with_skip(&mut plugin, &mut host, &mut tasks, detail_op, DETAIL_JSON_SKIP);
+        assert!(matches!(cmds.as_slice(), [HostCommand::ResolveStream { .. }]));
+        assert!(plugin.pending_skip.is_some());
+
+        let generation = Generation {
+            media: Id(7),
+            seek: Id(0),
+            context: Id(0),
+        };
+        let mut snapshot = PlaybackSnapshot::default();
+        snapshot.kind = Some(MediaKind::Video);
+        // ResolveUrl playback uses a private identity, so the host hides the URI.
+        snapshot.uri = None;
+        plugin
+            .on_event(
+                &mut host,
+                scoped_event(
+                    1,
+                    generation,
+                    HostEvent::MediaOpened {
+                        generation,
+                        snapshot,
+                    },
+                ),
+            )
+            .unwrap();
+        assert!(plugin.active_skip.is_some());
+
+        // Paused ticks never seek.
+        let cmds = plugin
+            .on_event(
+                &mut host,
+                scoped_event(
+                    1,
+                    generation,
+                    HostEvent::Tick {
+                        generation,
+                        position: 250.0,
+                        duration: 1420.0,
+                        paused: true,
+                    },
+                ),
+            )
+            .unwrap();
+        assert!(cmds.is_empty());
+
+        // Inside OP → seek to the end of OP and show OSD.
+        let cmds = plugin
+            .on_event(
+                &mut host,
+                scoped_event(
+                    1,
+                    generation,
+                    HostEvent::Tick {
+                        generation,
+                        position: 260.0,
+                        duration: 1420.0,
+                        paused: false,
+                    },
+                ),
+            )
+            .unwrap();
+        assert_eq!(cmds.len(), 2);
+        match &cmds[0] {
+            HostCommand::SeekAbsolute { seconds } => assert!((*seconds - 337.212).abs() < 1e-6),
+            other => panic!("expected SeekAbsolute, got {other:?}"),
+        }
+        assert!(matches!(&cmds[1], HostCommand::ShowOsd { message } if message.contains("OP")));
+
+        // The same range is skipped only once (rewatching the OP is not interrupted).
+        let cmds = plugin
+            .on_event(
+                &mut host,
+                scoped_event(
+                    1,
+                    generation,
+                    HostEvent::Tick {
+                        generation,
+                        position: 260.0,
+                        duration: 1420.0,
+                        paused: false,
+                    },
+                ),
+            )
+            .unwrap();
+        assert!(cmds.is_empty());
+
+        // Inside ED (AniSkip gives an explicit end, 1419.67) → seek there.
+        let cmds = plugin
+            .on_event(
+                &mut host,
+                scoped_event(
+                    1,
+                    generation,
+                    HostEvent::Tick {
+                        generation,
+                        position: 1_340.0,
+                        duration: 1420.0,
+                        paused: false,
+                    },
+                ),
+            )
+            .unwrap();
+        assert!(matches!(
+            cmds.as_slice(),
+            [HostCommand::SeekAbsolute { seconds }, HostCommand::ShowOsd { .. }]
+                if (*seconds - 1419.67).abs() < 1e-6
+        ));
+    }
+
+    #[test]
+    fn without_control_playback_skip_markers_remain_but_ticks_never_seek() {
+        let mut plugin = GirigiriPlugin::default();
+        let mut host = MockHost::default();
+        let mut tasks = Vec::new();
+        // Only ReadState: timeline markers come from ResolvedMedia.skip, but auto-seek is off.
+        plugin.on_event(&mut host, init_with(&[Capability::ReadState])).unwrap();
+        plugin
+            .on_event(
+                &mut host,
+                scoped_event(
+                    1,
+                    Generation::default(),
+                    resolve("https://ani.girigirilove.com/play/27221?sourceIndex=0&episodeIndex=0"),
+                ),
+            )
+            .unwrap();
+        let (detail_op, _) = host.pop();
+        let cmds = finish_with_skip(&mut plugin, &mut host, &mut tasks, detail_op, DETAIL_JSON_SKIP);
+        match cmds.as_slice() {
+            [HostCommand::ResolveStream { media, .. }] => assert_eq!(media.skip.len(), 2),
+            other => panic!("expected ResolveStream, got {other:?}"),
+        }
+        let generation = Generation {
+            media: Id(7),
+            seek: Id(0),
+            context: Id(0),
+        };
+        let mut snapshot = PlaybackSnapshot::default();
+        snapshot.kind = Some(MediaKind::Video);
+        plugin
+            .on_event(
+                &mut host,
+                scoped_event(
+                    1,
+                    generation,
+                    HostEvent::MediaOpened {
+                        generation,
+                        snapshot,
+                    },
+                ),
+            )
+            .unwrap();
+        let cmds = plugin
+            .on_event(
+                &mut host,
+                scoped_event(
+                    1,
+                    generation,
+                    HostEvent::Tick {
+                        generation,
+                        position: 260.0,
+                        duration: 1420.0,
+                        paused: false,
+                    },
+                ),
+            )
+            .unwrap();
+        assert!(cmds.is_empty());
+    }
+
+    #[test]
+    fn binds_pending_skip_only_to_the_expected_playlist_entry() {
+        let mut plugin = GirigiriPlugin::default();
+        let mut host = MockHost::default();
+        plugin.caps = Caps {
+            control_playback: true,
+            read_state: true,
+            notifications: false,
+        };
+        let generation = Generation {
+            media: Id(3),
+            ..Generation::default()
+        };
+        let spans = vec![skip::SkipSpan {
+            kind: skip::SkipType::Op,
+            start_ms: 60_000,
+            end_ms: 120_000,
+        }];
+        let pending = || PendingSkip {
+            request_id: Id(9),
+            via_url: false,
+            expected_uri: Some("iris-plugin://girigiri.player/girigiri/27221%3A0%3A7".into()),
+            spans: spans.clone(),
+        };
+
+        // Another episode opening must not inherit the skip cursor.
+        plugin.pending_skip = Some(pending());
+        let mut snapshot = PlaybackSnapshot::default();
+        snapshot.kind = Some(MediaKind::Video);
+        snapshot.uri = Some("iris-plugin://girigiri.player/girigiri/27221%3A0%3A8".into());
+        plugin
+            .on_event(
+                &mut host,
+                scoped_event(
+                    1,
+                    generation,
+                    HostEvent::MediaOpened {
+                        generation,
+                        snapshot: snapshot.clone(),
+                    },
+                ),
+            )
+            .unwrap();
+        assert!(plugin.active_skip.is_none());
+        assert!(plugin.pending_skip.is_none());
+
+        // The expected episode binds and seeks on Tick.
+        plugin.pending_skip = Some(pending());
+        snapshot.uri = Some("iris-plugin://girigiri.player/girigiri/27221%3A0%3A7".into());
+        plugin
+            .on_event(
+                &mut host,
+                scoped_event(
+                    1,
+                    generation,
+                    HostEvent::MediaOpened {
+                        generation,
+                        snapshot,
+                    },
+                ),
+            )
+            .unwrap();
+        assert!(plugin.active_skip.is_some());
+        let cmds = plugin
+            .on_event(
+                &mut host,
+                scoped_event(
+                    1,
+                    generation,
+                    HostEvent::Tick {
+                        generation,
+                        position: 61.0,
+                        duration: 1420.0,
+                        paused: false,
+                    },
+                ),
+            )
+            .unwrap();
+        // Notifications were not granted, so only the seek is emitted.
+        assert!(matches!(
+            cmds.as_slice(),
+            [HostCommand::SeekAbsolute { seconds }] if (*seconds - 120.0).abs() < 1e-6
+        ));
     }
 
     #[test]
@@ -715,7 +1777,43 @@ mod tests {
         assert!(host.closed.contains(&Id(50)), "body handle should be closed on cancel");
         assert!(plugin.pending.is_empty());
     }
+
+    #[test]
+    fn cancel_during_skip_lookup_clears_jobs_and_emits_nothing() {
+        let mut plugin = GirigiriPlugin::default();
+        let mut host = MockHost::default();
+        let mut tasks = Vec::new();
+        plugin
+            .on_event(
+                &mut host,
+                scoped_event(
+                    1,
+                    Generation::default(),
+                    resolve("https://ani.girigirilove.com/play/27221?sourceIndex=0&episodeIndex=0"),
+                ),
+            )
+            .unwrap();
+        let (detail_op, _) = host.pop();
+        let cmds = drive_response(&mut plugin, &mut host, &mut tasks, detail_op, 200, DETAIL_JSON_SKIP);
+        assert!(cmds.is_empty());
+        let (al_op, _) = host.pop();
+        assert!(!plugin.pending.is_empty());
+        let cmds = plugin
+            .on_event(&mut host, HostEvent::RequestCancelled { request_id: Id(9) })
+            .unwrap();
+        assert!(cmds.is_empty());
+        assert!(plugin.pending.is_empty());
+        assert!(plugin.jobs.is_empty());
+        // A late completion for the cancelled operation is ignored.
+        let cmds = plugin
+            .on_event(&mut host, completed_ok(al_op, to_value(&HttpResult::Response {
+                stream_handle: Id(901),
+                status: 200,
+                url: ANILIST_ENDPOINT.to_string(),
+                headers: Vec::new(),
+                written: None,
+            }).unwrap()))
+            .unwrap();
+        assert!(cmds.is_empty());
+    }
 }
-
-
-
