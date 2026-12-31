@@ -143,8 +143,10 @@ pub fn pick_anilist_ids(body: &Value, query: &str, episode: usize) -> Option<Ani
     if ambiguous { None } else { best.map(|(_, ids)| ids) }
 }
 
-/// Exact title/synonym matches are preferred. Partial matches are allowed only
-/// when the shared substring is long and represents most of the shorter title.
+/// Exact title/synonym matches are preferred. Also accept a sufficiently
+/// distinctive query when it is the beginning of an official title: AniList
+/// often returns "Silent Witch: ..." for the commonly used title "Silent Witch".
+/// Other partial matches still need to represent most of the shorter title.
 fn title_match_score(query: &str, candidate: &str) -> i32 {
     if query.is_empty() || candidate.is_empty() {
         return 0;
@@ -152,8 +154,20 @@ fn title_match_score(query: &str, candidate: &str) -> i32 {
     if query == candidate {
         return 120;
     }
-    let shorter = query.len().min(candidate.len());
-    let longer = query.len().max(candidate.len());
+
+    // Prefix matching is one-way and uses Unicode character counts rather
+    // than UTF-8 byte lengths, so the threshold behaves consistently across
+    // Latin, kana and CJK titles.
+    let query_len = query.chars().count();
+    let candidate_len = candidate.chars().count();
+    if query_len >= 8 && candidate.starts_with(query) {
+        return 80;
+    }
+
+    // Keep non-prefix containment conservative: the shorter normalized title
+    // must account for at least 65% of the longer one.
+    let shorter = query_len.min(candidate_len);
+    let longer = query_len.max(candidate_len);
     if shorter >= 8
         && shorter * 100 >= longer * 65
         && (query.contains(candidate) || candidate.contains(query))
@@ -421,6 +435,24 @@ mod tests {
              "title":{"native":"同名作品","romaji":null,"english":null},"synonyms":[]}
         ]}}});
         assert!(pick_anilist_ids(&ambiguous, "同名作品", 1).is_none());
+    }
+
+    #[test]
+    fn title_matching_uses_conservative_general_prefix_rules() {
+        // A sufficiently long normalized query may match the beginning of a
+        // longer official title.
+        assert_eq!(title_match_score("alphaarchive", "alphaarchiveextendededition"), 80);
+
+        // Short prefixes and reverse-prefix matches are not distinctive enough.
+        assert_eq!(title_match_score("archive", "archiveextendededition"), 0);
+        assert_eq!(title_match_score("extendededition", "edition"), 0);
+        assert_eq!(title_match_score("alphaarchiveextendededition", "alphaarchive"), 0);
+
+        // Exact matches remain strongest; non-prefix containment keeps its
+        // separate 65% length requirement.
+        assert_eq!(title_match_score("alphaarchive", "alphaarchive"), 120);
+        assert_eq!(title_match_score("longseriesname", "seriesname"), 60);
+        assert_eq!(title_match_score("seriesname", "unrelatedtitle"), 0);
     }
 
     #[test]
