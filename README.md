@@ -47,7 +47,7 @@ Jomouz/iris-plugin-girigiri-play
 1. 从 [Releases](https://github.com/Jomouz/iris-plugin-girigiri-play/releases) 下载
    `.irisplugin`，或自行 `python3 pack.py` 构建
 2. Iris → **设置 → 插件 → 发现 → 手动安装 → 本地安装包…**
-3. 选择 `dist/girigiri.player-v0.3.0.irisplugin`
+3. 选择 `dist/girigiri.player-v0.3.2.irisplugin`
 4. 审核权限：`url_resolver`（链接解析）、`net_http`（请求详情与跳过时间接口）、`notifications`（提示与 OSD）、`ui_toolbar`（控制栏开关）、`media_source`（原生剧集列表与选集解析）、`control_playback`（自动跳过）、`read_state`（接收播放进度）
    - 网络声明仅限 `m3u8.girigirilove.com`、`*.girigirilove.com`、`graphql.anilist.co`、`api.aniskip.com`、`api.theintrodb.org` 的 HTTPS/443
 
@@ -91,7 +91,7 @@ python3 pack.py            # 构建 wasm32 release 并打包 dist/*.irisplugin
 离线校验安装包（与 Iris 自带校验器一致）：
 
 ```powershell
-& "Iris安装目录\iris.exe" --check-plugin-archive dist\girigiri.player-v0.3.0.irisplugin
+& "Iris安装目录\iris.exe" --check-plugin-archive dist\girigiri.player-v0.3.2.irisplugin
 # => {"ok":true,"api_version":"0.0.3",...}
 ```
 
