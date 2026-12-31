@@ -1949,6 +1949,23 @@ mod tests {
     }
 
     #[test]
+    fn toolbar_action_toggles_auto_skip() {
+        let mut plugin = GirigiriPlugin::default();
+        let mut host = MockHost::default();
+        for expected_manual in [true, false] {
+            let cmds = plugin.on_event(&mut host, HostEvent::Action {
+                id: "toggle_auto_skip".into(),
+                value: None,
+                snapshot: None,
+            }).unwrap();
+            assert_eq!(plugin.manual_skip, expected_manual);
+            assert!(matches!(&cmds[0], HostCommand::SetToolbar { buttons }
+                if buttons.len() == 1 && buttons[0].active == !expected_manual
+                    && buttons[0].accent == !expected_manual));
+        }
+    }
+
+    #[test]
     fn toggle_preserves_markers_and_rearms_after_seek() {
         let mut plugin = GirigiriPlugin::default();
         let mut host = MockHost::default();
