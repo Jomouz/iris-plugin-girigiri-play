@@ -192,6 +192,12 @@ fn title_fallbacks(sub: &str, name: &str) -> Vec<String> {
             }
         }
     }
+    // Keep the full localized name as the final fallback, after its aliases.
+    let name = name.trim();
+    if !name.is_empty() && name != sub.trim() {
+        titles.retain(|s| !s.eq_ignore_ascii_case(name));
+        titles.push(name.to_string());
+    }
     titles
 }
 
