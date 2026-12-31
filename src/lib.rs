@@ -416,7 +416,11 @@ impl GirigiriPlugin {
                     ),
                     _ => None,
                 };
-                self.debug(format!("job={job} AniList HTTP {status} ids={ids:?}"));
+                let candidates = parsed.as_ref()
+                    .and_then(|v| v.pointer("/data/Page/media"))
+                    .and_then(Value::as_array).map(Vec::len);
+                let graphql_error = parsed.as_ref().is_some_and(|v| v.get("errors").is_some());
+                self.debug(format!("job={job} AniList HTTP {status} candidates={candidates:?} graphql_error={graphql_error} ids={ids:?}"));
                 // Only cache a clean 200 response without GraphQL errors; transport
                 // failures and malformed bodies are retried next time.
                 let clean = parsed
@@ -1176,6 +1180,14 @@ mod tests {
     };
 
     const DETAIL_JSON: &str = r#"{"code":1,"msg":"获取成功","info":{"vod_id":27221,"vod_name":"测试番剧","vod_play_from":"cht$$$chs","vod_play_url":"01$https://akua.girigirilove.com/a/01/playlist.m3u8#02$https://akua.girigirilove.com/a/02/playlist.m3u8#03$https://akua.girigirilove.com/a/03/playlist.m3u8#04$https://akua.girigirilove.com/a/04/playlist.m3u8#05$https://akua.girigirilove.com/a/05/playlist.m3u8#06$https://akua.girigirilove.com/a/06/playlist.m3u8#07$https://akua.girigirilove.com/a/07/playlist.m3u8#08$https://akua.girigirilove.com/a/08/playlist.m3u8#$$$01$https://akua.girigirilove.com/b/01/playlist.m3u8#"}}"#;
+
+    #[test]
+    fn mixed_title_fallbacks_include_english_and_chinese() {
+        let titles = title_fallbacks("沉默的魔女", "Silent Witch 沉默魔女的秘密");
+        assert!(titles.iter().any(|s| s == "Silent Witch"));
+        assert!(titles.iter().any(|s| s == "沉默魔女的秘密"));
+        assert_eq!(titles.iter().filter(|s| s.as_str() == "Silent Witch").count(), 1);
+    }
 
     const DETAIL_JSON_SKIP: &str = r#"{"code":1,"msg":"获取成功","info":{"vod_id":27221,"vod_name":"测试番剧","vod_sub":"どうも、好きな人に惚れ薬を依頼された魔女です。","vod_play_from":"cht","vod_play_url":"01$https://akua.girigirilove.com/a/01/playlist.m3u8#02$https://akua.girigirilove.com/a/02/playlist.m3u8"}}"#;
 
