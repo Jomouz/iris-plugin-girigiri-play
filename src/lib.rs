@@ -48,6 +48,9 @@ const SKIP_TIMEOUT_MS: u32 = 5_000;
 /// Max simultaneous outstanding HTTP operations; one resolve can hold a detail read plus
 /// three skip lookups (AniList, AniSkip, TheIntroDB).
 const MAX_PENDING: usize = 8;
+/// Keep diagnostic output comfortably below host command argument quotas.
+const MAX_LOG_BYTES: usize = 220;
+const MAX_LOGS_PER_EVENT: usize = 4;
 
 #[derive(Clone, Copy, Default)]
 struct Caps {
@@ -139,6 +142,8 @@ pub struct GirigiriPlugin {
     manual_skip: bool,
     pending_skip: Option<PendingSkip>,
     active_skip: Option<ActiveSkip>,
+    /// Buffered only for the current host event; never accumulate across events.
+    debug_logs: Vec<HostCommand>,
 }
 
 /// GiriGiri sometimes concatenates several aliases in vod_sub. Slash-separated
@@ -214,8 +219,23 @@ fn title_fallbacks(sub: &str, name: &str) -> Vec<String> {
 }
 
 impl GirigiriPlugin {
-    // Avoid host Log quota failures during playback.
-    fn debug(&mut self, _message: impl Into<String>) {}
+    // Emit short, bounded diagnostics. The host validates each Log argument,
+    // so truncate on a UTF-8 boundary and cap commands per event as well.
+    fn debug(&mut self, message: impl Into<String>) {
+        if self.debug_logs.len() >= MAX_LOGS_PER_EVENT {
+            return;
+        }
+        let message = message.into();
+        let mut end = message.len().min(MAX_LOG_BYTES);
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        let message = &message[..end];
+        self.debug_logs.push(iris_plugin_sdk::ui::log(
+            iris_plugin_sdk::api::v2::wire::LogLevel::Info,
+            format!("[GiriGiri Skip] {message}"),
+        ));
+    }
 
     fn begin(
         &mut self,
@@ -1034,7 +1054,10 @@ impl GirigiriPlugin {
         host: &mut H,
         event: HostEvent<Value>,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
-        self.handle_event(host, event)
+        self.debug_logs.clear();
+        let mut commands = self.handle_event(host, event)?;
+        commands.append(&mut self.debug_logs);
+        Ok(commands)
     }
 
     fn toolbar(&self) -> HostCommand {
