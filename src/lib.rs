@@ -994,6 +994,19 @@ impl GirigiriPlugin {
         })
     }
 
+    fn toolbar(&self) -> HostCommand {
+        use iris_plugin_sdk::ui::{set_toolbar, ToolbarButtonBuilder};
+        let enabled = !self.manual_skip;
+        set_toolbar(vec![
+            ToolbarButtonBuilder::new("auto_skip", "OP/ED", "toggle_auto_skip")
+                .icon("skip-forward")
+                .tooltip(if enabled { "OP/ED 自动跳过：开启，点击关闭" } else { "OP/ED 自动跳过：关闭，点击开启" })
+                .active(enabled)
+                .accent(enabled)
+                .build(),
+        ])
+    }
+
     fn handle_event<H: Host>(&mut self, host: &mut H, event: HostEvent<Value>) -> Result<Vec<HostCommand>, ErrorCode> {
         match event {
             HostEvent::Window { body, .. } => self.handle_event(host, *body),
@@ -1003,7 +1016,7 @@ impl GirigiriPlugin {
                     read_state: capabilities.contains(&Capability::ReadState),
                     notifications: capabilities.contains(&Capability::Notifications),
                 };
-                Ok(Vec::new())
+                Ok(vec![self.toolbar()])
             }
             HostEvent::SourceResolve {
                 request_id,
@@ -1044,7 +1057,7 @@ impl GirigiriPlugin {
                         active.cursor.reset();
                     }
                 }
-                Ok(vec![toast(if self.manual_skip {
+                Ok(vec![self.toolbar(), toast(if self.manual_skip {
                     "OP/ED 自动跳过：关闭（保留时间轴标记，可手动点击跳过）"
                 } else {
                     "OP/ED 自动跳过：开启"
