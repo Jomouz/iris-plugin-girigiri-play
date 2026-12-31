@@ -144,6 +144,22 @@ pub struct GirigiriPlugin {
 /// individual aliases before the localized name, preserving their order.
 fn title_fallbacks(sub: &str, name: &str) -> Vec<String> {
     let mut titles = Vec::new();
+    // English titles themselves may contain commas. Preserve the first two
+    // Latin segments as an additional candidate before trying fragments.
+    let parts: Vec<&str> = sub.split([',', '，', '|', '｜', '\n', '\r']).collect();
+    if parts.len() >= 2 {
+        let first = parts[0].trim();
+        let second = parts[1].trim();
+        if !first.is_empty() && !second.is_empty()
+            && first.is_ascii() && second.is_ascii()
+            && sub.trim_start().starts_with(first)
+        {
+            let combined = format!("{first}, {second}");
+            if combined != sub.trim() {
+                titles.push(combined);
+            }
+        }
+    }
     for candidate in sub.split([',', '，', '|', '｜', '\n', '\r'])
         .chain(std::iter::once(name))
         .map(str::trim)
@@ -1892,8 +1908,9 @@ mod tests {
             "Bastard!! Heavy Metal, Dark Fantasy,BASTARD！！暗黑破坏神 BASTARD!! ―暗黒の破壊神―",
             "BASTARD！！暗黑破坏神",
         );
-        assert_eq!(titles[0], "Bastard!! Heavy Metal");
-        assert_eq!(titles[1], "Dark Fantasy");
+        assert_eq!(titles[0], "Bastard!! Heavy Metal, Dark Fantasy");
+        assert_eq!(titles[1], "Bastard!! Heavy Metal");
+        assert_eq!(titles[2], "Dark Fantasy");
         assert_eq!(titles.last().unwrap(), "BASTARD！！暗黑破坏神");
         assert!(super::title_fallbacks("Title", "Title").is_empty());
     }
