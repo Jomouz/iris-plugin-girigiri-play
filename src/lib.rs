@@ -122,6 +122,7 @@ struct PendingSkip {
 /// Auto-skip state for the media generation the host confirmed via `MediaOpened`.
 struct ActiveSkip {
     media: Id,
+    seek: Id,
     cursor: skip::SkipCursor,
 }
 
@@ -136,6 +137,7 @@ pub struct GirigiriPlugin {
     /// Final merged skip spans keyed by `(vod_id, source_index, episode_index)`.
     skip_cache: BTreeMap<(String, usize, usize), Vec<skip::SkipSpan>>,
     caps: Caps,
+    manual_skip: bool,
     pending_skip: Option<PendingSkip>,
     active_skip: Option<ActiveSkip>,
 }
@@ -891,6 +893,7 @@ impl GirigiriPlugin {
                 } else {
                     Some(ActiveSkip {
                         media: generation.media,
+                        seek: generation.seek,
                         cursor: skip::SkipCursor::new(pending.spans),
                     })
                 };
@@ -908,7 +911,7 @@ impl GirigiriPlugin {
         duration: f64,
         paused: bool,
     ) -> Vec<HostCommand> {
-        if paused || !self.caps.control_playback || !self.caps.read_state {
+        if paused || self.manual_skip || !self.caps.control_playback || !self.caps.read_state {
             return Vec::new();
         }
         let Some(active) = self.active_skip.as_mut() else {
@@ -916,6 +919,10 @@ impl GirigiriPlugin {
         };
         if active.media != generation.media {
             return Vec::new();
+        }
+        if active.seek != generation.seek {
+            active.seek = generation.seek;
+            active.cursor.reset();
         }
         let Some(decision) = active.cursor.tick(position, duration) else {
             return Vec::new();
@@ -1030,6 +1037,19 @@ impl GirigiriPlugin {
                     ),
                 )),
             },
+            HostEvent::Command { id, .. } if id == "toggle_auto_skip" => {
+                self.manual_skip = !self.manual_skip;
+                if !self.manual_skip {
+                    if let Some(active) = self.active_skip.as_mut() {
+                        active.cursor.reset();
+                    }
+                }
+                Ok(vec![toast(if self.manual_skip {
+                    "OP/ED 自动跳过：关闭（保留时间轴标记，可手动点击跳过）"
+                } else {
+                    "OP/ED 自动跳过：开启"
+                })])
+            }
             HostEvent::Command { id, .. } if id == "open" => {
                 Ok(self.begin(host, Id(0), resolve::PlayTarget {
                     vod_id: String::new(),
