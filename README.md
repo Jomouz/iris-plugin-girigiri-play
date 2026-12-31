@@ -17,7 +17,7 @@ https://ani.girigirilove.com/play/27221?sourceIndex=0&episodeIndex=7
 解析每一集时，插件会尽力查询该集的 OP/ED 时间点，并按下列方式交给 Iris：
 
 - **时间轴标记**：写入 `ResolvedMedia.skip`，Iris 在进度条上画出可点击的跳过区，点击即跳到区间末尾（Iris 原生能力，无需额外权限）。
-- **自动跳过**：插件获得 `control_playback` 与 `read_state` 后，在播放进入区间时发送 `SeekAbsolute` 跳到区间末尾，并在 `notifications` 已授权时显示“已跳过 OP/ED”OSD。默认开启；可在命令面板（Ctrl+P）搜索「GiriGiri：切换 OP/ED 自动跳过」切换。关闭后保留时间轴标记，手动点击跳过。开关在插件运行期间有效，重启插件后恢复默认开启。拖动进度条后重新启用区间检测，进入 OP/ED 区间仍可自动跳过。
+- **自动跳过**：插件获得 `control_playback` 与 `read_state` 后，在播放进入区间时发送 `SeekAbsolute` 跳到区间末尾，并在 `notifications` 已授权时显示“已跳过 OP/ED”OSD。默认开启；可点击播放器控制栏的 OP/ED 按钮切换，也可在命令面板（Ctrl+P）搜索「GiriGiri：切换 OP/ED 自动跳过」。按钮高亮表示开启，悬停可查看状态。控制栏位置由 Iris 主程序决定。关闭后保留时间轴标记，手动点击跳过。开关在插件运行期间有效，重启插件后恢复默认开启。拖动进度条后重新启用区间检测，进入 OP/ED 区间仍可自动跳过。
 - 未授予 `control_playback` 时只保留时间轴标记，不会自动跳转。
 
 时间点查询链路（全部为公开接口）：
@@ -48,7 +48,7 @@ Jomouz/iris-plugin-girigiri-play
    `.irisplugin`，或自行 `python3 pack.py` 构建
 2. Iris → **设置 → 插件 → 发现 → 手动安装 → 本地安装包…**
 3. 选择 `dist/girigiri.player-v0.3.0.irisplugin`
-4. 审核权限：`url_resolver`（链接解析）、`net_http`（请求详情与跳过时间接口）、`notifications`（提示与 OSD）、`media_source`（原生剧集列表与选集解析）、`control_playback`（自动跳过）、`read_state`（接收播放进度）
+4. 审核权限：`url_resolver`（链接解析）、`net_http`（请求详情与跳过时间接口）、`notifications`（提示与 OSD）、`ui_toolbar`（控制栏开关）、`media_source`（原生剧集列表与选集解析）、`control_playback`（自动跳过）、`read_state`（接收播放进度）
    - 网络声明仅限 `m3u8.girigirilove.com`、`*.girigirilove.com`、`graphql.anilist.co`、`api.aniskip.com`、`api.theintrodb.org` 的 HTTPS/443
 
 安装后打开链接即可，两种方式：
