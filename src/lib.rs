@@ -147,7 +147,7 @@ pub struct GirigiriPlugin {
 /// first because they are usually the canonical AniList title.
 fn title_fallbacks(sub: &str, name: &str) -> Vec<String> {
     fn has_kana(text: &str) -> bool {
-        text.chars().any(|c| ('\\u{3040}'..='\\u{30ff}').contains(&c))
+        text.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c))
     }
     let mut titles: Vec<String> = Vec::new();
     let mut add = |candidate: &str| {
@@ -172,14 +172,14 @@ fn title_fallbacks(sub: &str, name: &str) -> Vec<String> {
             for (i, c) in segment.char_indices() {
                 if c == ',' || c == '，' {
                     let tail = segment[i + c.len_utf8()..].trim_start();
-                    let next_alias = tail.split([',', '，', '|', '｜', '\\n', '\\r']).next().unwrap_or("");
-                    if next_alias.chars().any(|ch| ('\\u{3400}'..='\\u{9fff}').contains(&ch)) {
+                    let next_alias = tail.split([',', '，', '|', '｜', '\n', '\r']).next().unwrap_or("");
+                    if next_alias.chars().any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch)) {
                         add(&segment[..i]);
                         break;
                     }
                 }
             }
-            for part in segment.split([',', '，', '|', '｜', '\\n', '\\r']) {
+            for part in segment.split([',', '，', '|', '｜', '\n', '\r']) {
                 add(part);
                 // Split Latin/CJK boundaries, not Japanese kana/kanji boundaries.
                 let mut runs = Vec::new();
@@ -188,7 +188,7 @@ fn title_fallbacks(sub: &str, name: &str) -> Vec<String> {
                 let mut mixed = false;
                 for (i, c) in part.char_indices() {
                     let kind = if c.is_ascii_alphabetic() { 1 }
-                        else if ('\\u{3400}'..='\\u{9fff}').contains(&c) { 2 }
+                        else if ('\u{3400}'..='\u{9fff}').contains(&c) { 2 }
                         else { 0 };
                     if kind == 0 { continue; }
                     if last != 0 && kind != last {
