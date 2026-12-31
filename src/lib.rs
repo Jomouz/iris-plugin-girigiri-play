@@ -155,6 +155,18 @@ fn title_fallbacks(sub: &str, name: &str) -> Vec<String> {
         }
     };
     for source in [sub, name] {
+        // A comma can be part of an English title. Preserve the complete
+        // prefix before a comma that introduces a CJK alias, then also try
+        // the individual pieces below.
+        for (i, c) in source.char_indices() {
+            if c == ',' || c == '，' {
+                let tail = source[i + c.len_utf8()..].trim_start();
+                if tail.chars().next().is_some_and(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch)) {
+                    add(&source[..i]);
+                    break;
+                }
+            }
+        }
         for part in source.split([',', '，', '|', '｜', '\n', '\r']) {
             add(part);
             // Split Latin/CJK boundaries, not Japanese kana/kanji boundaries.
