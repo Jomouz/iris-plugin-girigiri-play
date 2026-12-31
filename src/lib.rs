@@ -145,31 +145,39 @@ pub struct GirigiriPlugin {
 /// GiriGiri sometimes concatenates several aliases in vod_sub. Search the
 /// individual aliases before the localized name, preserving their order.
 fn title_fallbacks(sub: &str, name: &str) -> Vec<String> {
-    let mut titles = Vec::new();
-    // English titles themselves may contain commas. Preserve the first two
-    // Latin segments as an additional candidate before trying fragments.
-    let parts: Vec<&str> = sub.split([',', '，', '|', '｜', '\n', '\r']).collect();
-    if parts.len() >= 2 {
-        let first = parts[0].trim();
-        let second = parts[1].trim();
-        if !first.is_empty() && !second.is_empty()
-            && first.is_ascii() && second.is_ascii()
-            && sub.trim_start().starts_with(first)
-        {
-            let combined = format!("{first}, {second}");
-            if combined != sub.trim() {
-                titles.push(combined);
-            }
-        }
-    }
-    for candidate in sub.split([',', '，', '|', '｜', '\n', '\r'])
-        .chain(std::iter::once(name))
-        .map(str::trim)
-    {
+    let mut titles: Vec<String> = Vec::new();
+    let mut add = |candidate: &str| {
+        let candidate = candidate.trim();
         if !candidate.is_empty() && candidate != sub.trim()
-            && !titles.iter().any(|s: &String| s.eq_ignore_ascii_case(candidate))
+            && !titles.iter().any(|s| s.eq_ignore_ascii_case(candidate))
         {
             titles.push(candidate.to_string());
+        }
+    };
+    for source in [sub, name] {
+        for part in source.split([',', '，', '|', '｜', '\n', '\r']) {
+            add(part);
+            // Split Latin/CJK boundaries, not Japanese kana/kanji boundaries.
+            let mut runs = Vec::new();
+            let mut start = 0;
+            let mut last = 0u8;
+            let mut mixed = false;
+            for (i, c) in part.char_indices() {
+                let kind = if c.is_ascii_alphabetic() { 1 }
+                    else if ('\u{3400}'..='\u{9fff}').contains(&c) { 2 }
+                    else { 0 };
+                if kind == 0 { continue; }
+                if last != 0 && kind != last {
+                    runs.push(part[start..i].trim());
+                    start = i;
+                    mixed = true;
+                }
+                last = kind;
+            }
+            if mixed {
+                runs.push(part[start..].trim());
+                for run in runs { add(run); }
+            }
         }
     }
     titles
