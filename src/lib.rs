@@ -578,9 +578,9 @@ impl GirigiriPlugin {
         if title.is_empty() || episode == 0 {
             return self.complete_job(job_id);
         }
-        if let Some(ids) = self.ids_cache.get(&title).copied() {
+        if let Some(Some(ids)) = self.ids_cache.get(&title).copied() {
             self.debug(format!("AniList cache query={:?} ids={:?}", title, ids));
-            return self.start_providers(host, job_id, ids, episode);
+            return self.start_providers(host, job_id, Some(ids), episode);
         }
         self.debug(format!("AniList search query={:?} episode={}", title, episode));
         let body = skip::anilist_query_body(&title);
@@ -637,9 +637,24 @@ impl GirigiriPlugin {
         else {
             return Vec::new();
         };
-        if cache {
+        // A subtitle may be a synopsis rather than the series title.
+        // Retry once with the main title before giving up.
+        if cache && ids.is_none() {
+            let fallback = self.jobs.get(&job_id)
+                .map(|job| job.vod_name.trim().to_string())
+                .filter(|name| !name.is_empty() && name != &title);
+            if let Some(fallback) = fallback {
+                self.debug(format!("job={job_id} AniList fallback {:?} -> {:?}", title, fallback));
+                if let Some(job) = self.jobs.get_mut(&job_id) {
+                    job.title = fallback.clone();
+                }
+                return self.begin_skip_lookup(host, job_id, &fallback, episode);
+            }
+        }
+        if cache && ids.is_some() {
             self.ids_cache.insert(title, ids);
         } else {
+            // Do not permanently cache a failed match or an empty skip result.
             self.mark_degraded(job_id);
         }
         self.start_providers(host, job_id, ids, episode)
