@@ -334,6 +334,11 @@ impl SkipCursor {
         Self { ranges, done }
     }
 
+    /// Rearm after a seek so a user can enter a skipped interval again.
+    pub fn reset(&mut self) {
+        self.done.fill(false);
+    }
+
     pub fn tick(&mut self, position: f64, duration: f64) -> Option<SkipDecision> {
         if self.ranges.is_empty()
             || !position.is_finite()
