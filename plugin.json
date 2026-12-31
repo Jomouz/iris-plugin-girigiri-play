@@ -74,6 +74,11 @@
       "id": "open",
       "title": "GiriGiri：如何打开播放页链接",
       "subtitle": "提示用 Iris 的 Ctrl+U 打开链接，自动解析真实 m3u8 播放"
+    },
+    {
+      "id": "toggle_auto_skip",
+      "title": "GiriGiri：切换 OP/ED 自动跳过",
+      "subtitle": "开启自动跳过或关闭后手动点击时间轴标记；默认开启"
     }
   ],
   "sources": [
