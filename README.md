@@ -17,7 +17,7 @@ https://ani.girigirilove.com/play/27221?sourceIndex=0&episodeIndex=7
 解析每一集时，插件会尽力查询该集的 OP/ED 时间点，并按下列方式交给 Iris：
 
 - **时间轴标记**：写入 `ResolvedMedia.skip`，Iris 在进度条上画出可点击的跳过区，点击即跳到区间末尾（Iris 原生能力，无需额外权限）。
-- **自动跳过**：插件获得 `control_playback` 与 `read_state` 后，在播放进入区间时发送 `SeekAbsolute` 跳到区间末尾，并在 `notifications` 已授权时显示“已跳过 OP/ED”OSD。每个区间只自动跳一次，之后手动拖回重看不会被再次打断。
+- **自动跳过**：插件获得 `control_playback` 与 `read_state` 后，在播放进入区间时发送 `SeekAbsolute` 跳到区间末尾，并在 `notifications` 已授权时显示“已跳过 OP/ED”OSD。默认开启；可在命令面板（Ctrl+P）搜索「GiriGiri：切换 OP/ED 自动跳过」切换。关闭后保留时间轴标记，手动点击跳过。开关在插件运行期间有效，重启插件后恢复默认开启。拖动进度条后重新启用区间检测，进入 OP/ED 区间仍可自动跳过。
 - 未授予 `control_playback` 时只保留时间轴标记，不会自动跳转。
 
 时间点查询链路（全部为公开接口）：
