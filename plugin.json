@@ -14,7 +14,8 @@
     "net_http",
     "notifications",
     "control_playback",
-    "read_state"
+    "read_state",
+    "ui_toolbar"
   ],
   "network": {
     "net_hosts": [
