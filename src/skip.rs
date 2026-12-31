@@ -143,14 +143,21 @@ pub fn pick_anilist_ids(body: &Value, query: &str, episode: usize) -> Option<Ani
     if ambiguous { None } else { best.map(|(_, ids)| ids) }
 }
 
-/// Exact title/synonym matches are preferred. Partial matches are allowed only
-/// when the shared substring is long and represents most of the shorter title.
+/// Exact title/synonym matches are preferred. Also accept a sufficiently
+/// distinctive query when it is the beginning of an official title: AniList
+/// often returns "Silent Witch: ..." for the commonly used title "Silent Witch".
+/// Other partial matches still need to represent most of the shorter title.
 fn title_match_score(query: &str, candidate: &str) -> i32 {
     if query.is_empty() || candidate.is_empty() {
         return 0;
     }
     if query == candidate {
         return 120;
+    }
+    // Prefix matches are intentionally one-way: a short season/spinoff title
+    // must not match merely because it prefixes a longer user query.
+    if query.len() >= 8 && candidate.starts_with(query) {
+        return 80;
     }
     let shorter = query.len().min(candidate.len());
     let longer = query.len().max(candidate.len());
@@ -421,6 +428,20 @@ mod tests {
              "title":{"native":"同名作品","romaji":null,"english":null},"synonyms":[]}
         ]}}});
         assert!(pick_anilist_ids(&ambiguous, "同名作品", 1).is_none());
+    }
+
+    #[test]
+    fn accepts_distinctive_prefix_of_official_anilist_title() {
+        let body = json!({"data":{"Page":{"media":[
+            {"id":179966,"idMal":59459,"episodes":13,"format":"TV",
+             "title":{"native":"サイレント・ウィッチ 沈黙の魔女の隠しごと",
+                      "romaji":"Silent Witch: Chinmoku no Majo no Kakushigoto",
+                      "english":"Silent Witch"},"synonyms":[]}
+        ]}}});
+        assert_eq!(
+            pick_anilist_ids(&body, "Silent Witch", 3),
+            Some(AniListIds { anilist_id: Some(179966), mal_id: Some(59459) })
+        );
     }
 
     #[test]
