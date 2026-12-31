@@ -143,7 +143,7 @@ impl GirigiriPlugin {
     fn debug(&mut self, message: impl Into<String>) {
         self.debug_logs.push(iris_plugin_sdk::ui::log(
             iris_plugin_sdk::api::v2::wire::LogLevel::Info,
-            format!("[GiriGiri Skip] {}", message.into()),
+            format!("[GiriGiri Skip] {}", message.into().chars().take(120).collect::<String>()),
         ));
     }
 
@@ -372,7 +372,7 @@ impl GirigiriPlugin {
                     ),
                     _ => None,
                 };
-                self.debug(format!("job={job} AniList HTTP {status} ids={ids:?} response={}", String::from_utf8_lossy(&body).chars().take(4000).collect::<String>()));
+                self.debug(format!("job={job} AniList HTTP {status} ids={ids:?}"));
                 // Only cache a clean 200 response without GraphQL errors; transport
                 // failures and malformed bodies are retried next time.
                 let clean = parsed
@@ -381,7 +381,7 @@ impl GirigiriPlugin {
                 self.finish_anilist(host, job, ids, clean)
             }
             FetchPurpose::AniSkip { job } => {
-                self.debug(format!("job={job} AniSkip HTTP {status} response={}", String::from_utf8_lossy(&body).chars().take(4000).collect::<String>()));
+                self.debug(format!("job={job} AniSkip HTTP {status}"));
                 let spans = if status == 200 {
                     match iris_plugin_sdk::serde_json::from_slice::<Value>(&body) {
                         Ok(value) => skip::extract_aniskip_ranges(&value),
@@ -400,7 +400,7 @@ impl GirigiriPlugin {
                 self.finish_lookup(job, SkipSource::AniSkip, spans)
             }
             FetchPurpose::IntroDb { job } => {
-                self.debug(format!("job={job} TheIntroDB HTTP {status} response={}", String::from_utf8_lossy(&body).chars().take(4000).collect::<String>()));
+                self.debug(format!("job={job} TheIntroDB HTTP {status}"));
                 let spans = if status == 200 {
                     match iris_plugin_sdk::serde_json::from_slice::<Value>(&body) {
                         Ok(value) => skip::extract_introdb_ranges(&value),
