@@ -129,7 +129,6 @@ struct ActiveSkip {
 #[derive(Default)]
 pub struct GirigiriPlugin {
     pending: BTreeMap<Id, Pending>,
-    debug_logs: Vec<HostCommand>,
     jobs: BTreeMap<u64, ResolveJob>,
     next_job: u64,
     /// AniList title lookup results keyed by the exact search title.
@@ -205,12 +204,9 @@ fn title_fallbacks(sub: &str, name: &str) -> Vec<String> {
 }
 
 impl GirigiriPlugin {
-    fn debug(&mut self, message: impl Into<String>) {
-        self.debug_logs.push(iris_plugin_sdk::ui::log(
-            iris_plugin_sdk::api::v2::wire::LogLevel::Info,
-            format!("[GiriGiri Skip] {}", message.into().chars().take(120).collect::<String>()),
-        ));
-    }
+    // Host Log commands can fail quota validation and terminate the plugin.
+    // Keep diagnostics out of the host command stream during normal playback.
+    fn debug(&mut self, _message: impl Into<String>) {}
 
     fn begin(
         &mut self,
@@ -1016,15 +1012,7 @@ impl GirigiriPlugin {
         host: &mut H,
         event: HostEvent<Value>,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
-        let result = self.handle_event(host, event);
-        result.map(|mut commands| {
-            let mut logs = std::mem::take(&mut self.debug_logs);
-            // Keep existing state-machine tests focused on playback commands.
-            #[cfg(test)]
-            logs.clear();
-            logs.append(&mut commands);
-            logs
-        })
+        self.handle_event(host, event)
     }
 
     fn toolbar(&self) -> HostCommand {
