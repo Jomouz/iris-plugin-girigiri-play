@@ -219,8 +219,9 @@ fn title_fallbacks(sub: &str, name: &str) -> Vec<String> {
 }
 
 impl GirigiriPlugin {
-    // Emit short, bounded diagnostics. The host validates each Log argument,
-    // so truncate on a UTF-8 boundary and cap commands per event as well.
+    // Emit short, bounded diagnostics in production builds. Unit tests keep
+    // the host command stream deterministic and assert playback commands only.
+    #[cfg(not(test))]
     fn debug(&mut self, message: impl Into<String>) {
         if self.debug_logs.len() >= MAX_LOGS_PER_EVENT {
             return;
@@ -230,12 +231,14 @@ impl GirigiriPlugin {
         while !message.is_char_boundary(end) {
             end -= 1;
         }
-        let message = &message[..end];
         self.debug_logs.push(iris_plugin_sdk::ui::log(
             iris_plugin_sdk::api::v2::wire::LogLevel::Info,
-            format!("[GiriGiri Skip] {message}"),
+            format!("[GiriGiri Skip] {}", &message[..end]),
         ));
     }
+
+    #[cfg(test)]
+    fn debug(&mut self, _message: impl Into<String>) {}
 
     fn begin(
         &mut self,
