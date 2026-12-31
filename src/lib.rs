@@ -141,9 +141,13 @@ pub struct GirigiriPlugin {
     active_skip: Option<ActiveSkip>,
 }
 
-/// GiriGiri sometimes concatenates several aliases in vod_sub. Search the
-/// individual aliases before the localized name, preserving their order.
+/// GiriGiri sometimes concatenates several aliases in vod_sub. Slash-separated
+/// entries are treated as distinct aliases; Japanese-script entries are tried
+/// first because they are usually the canonical AniList title.
 fn title_fallbacks(sub: &str, name: &str) -> Vec<String> {
+    fn has_kana(text: &str) -> bool {
+        text.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c))
+    }
     let mut titles: Vec<String> = Vec::new();
     let mut add = |candidate: &str| {
         let candidate = candidate.trim();
@@ -153,44 +157,50 @@ fn title_fallbacks(sub: &str, name: &str) -> Vec<String> {
             titles.push(candidate.to_string());
         }
     };
+
     for source in [sub, name] {
-        // A comma can be part of an English title. Preserve the complete
-        // prefix before a comma that introduces a CJK alias, then also try
-        // the individual pieces below.
-        for (i, c) in source.char_indices() {
-            if c == ',' || c == '，' {
-                let tail = source[i + c.len_utf8()..].trim_start();
-                // An alias may start with Latin text followed by CJK (e.g.
-                // "BASTARD！！暗黑破坏神"). Inspect only this comma-delimited part.
-                let next_alias = tail.split([',', '，', '|', '｜', '\n', '\r']).next().unwrap_or("");
-                if next_alias.chars().any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch)) {
-                    add(&source[..i]);
-                    break;
+        // Slash is used by GiriGiri to join localized and original-language
+        // aliases. Search kana-bearing segments before translated segments.
+        let mut segments: Vec<&str> = source.split(['/', '／']).map(str::trim)
+            .filter(|part| !part.is_empty()).collect();
+        segments.sort_by_key(|part| if has_kana(part) { 0 } else { 1 });
+
+        for segment in segments {
+            // A comma can be part of an English title. Preserve the complete
+            // prefix before a comma that introduces a CJK alias.
+            for (i, c) in segment.char_indices() {
+                if c == ',' || c == '，' {
+                    let tail = segment[i + c.len_utf8()..].trim_start();
+                    let next_alias = tail.split([',', '，', '|', '｜', '\n', '\r']).next().unwrap_or("");
+                    if next_alias.chars().any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch)) {
+                        add(&segment[..i]);
+                        break;
+                    }
                 }
             }
-        }
-        for part in source.split([',', '，', '|', '｜', '\n', '\r']) {
-            add(part);
-            // Split Latin/CJK boundaries, not Japanese kana/kanji boundaries.
-            let mut runs = Vec::new();
-            let mut start = 0;
-            let mut last = 0u8;
-            let mut mixed = false;
-            for (i, c) in part.char_indices() {
-                let kind = if c.is_ascii_alphabetic() { 1 }
-                    else if ('\u{3400}'..='\u{9fff}').contains(&c) { 2 }
-                    else { 0 };
-                if kind == 0 { continue; }
-                if last != 0 && kind != last {
-                    runs.push(part[start..i].trim());
-                    start = i;
-                    mixed = true;
+            for part in segment.split([',', '，', '|', '｜', '\n', '\r']) {
+                add(part);
+                // Split Latin/CJK boundaries, not Japanese kana/kanji boundaries.
+                let mut runs = Vec::new();
+                let mut start = 0;
+                let mut last = 0u8;
+                let mut mixed = false;
+                for (i, c) in part.char_indices() {
+                    let kind = if c.is_ascii_alphabetic() { 1 }
+                        else if ('\u{3400}'..='\u{9fff}').contains(&c) { 2 }
+                        else { 0 };
+                    if kind == 0 { continue; }
+                    if last != 0 && kind != last {
+                        runs.push(part[start..i].trim());
+                        start = i;
+                        mixed = true;
+                    }
+                    last = kind;
                 }
-                last = kind;
-            }
-            if mixed {
-                runs.push(part[start..].trim());
-                for run in runs { add(run); }
+                if mixed {
+                    runs.push(part[start..].trim());
+                    for run in runs { add(run); }
+                }
             }
         }
     }
@@ -204,8 +214,7 @@ fn title_fallbacks(sub: &str, name: &str) -> Vec<String> {
 }
 
 impl GirigiriPlugin {
-    // Host Log commands can fail quota validation and terminate the plugin.
-    // Keep diagnostics out of the host command stream during normal playback.
+    // Avoid host Log quota failures during playback.
     fn debug(&mut self, _message: impl Into<String>) {}
 
     fn begin(
@@ -433,11 +442,24 @@ impl GirigiriPlugin {
                     ),
                     _ => None,
                 };
+                let candidate_titles: Vec<String> = parsed.as_ref()
+                    .and_then(|v| v.pointer("/data/Page/media"))
+                    .and_then(Value::as_array)
+                    .map(|items| items.iter().take(5).map(|item| {
+                        let title = item.get("title").unwrap_or(&Value::Null);
+                        let native = title.get("native").and_then(Value::as_str).unwrap_or("-");
+                        let romaji = title.get("romaji").and_then(Value::as_str).unwrap_or("-");
+                        let english = title.get("english").and_then(Value::as_str).unwrap_or("-");
+                        let mal = item.get("idMal").and_then(Value::as_u64);
+                        format!("id={:?}/mal={mal:?} n={native:?} r={romaji:?} e={english:?}",
+                            item.get("id").and_then(Value::as_u64))
+                    }).collect())
+                    .unwrap_or_default();
                 let candidates = parsed.as_ref()
                     .and_then(|v| v.pointer("/data/Page/media"))
                     .and_then(Value::as_array).map(Vec::len);
                 let graphql_error = parsed.as_ref().is_some_and(|v| v.get("errors").is_some());
-                self.debug(format!("job={job} AniList HTTP {status} candidates={candidates:?} graphql_error={graphql_error} ids={ids:?}"));
+                self.debug(format!("job={job} AniList HTTP {status} candidates={candidates:?} graphql_error={graphql_error} ids={ids:?} titles={candidate_titles:?}"));
                 // Only cache a clean 200 response without GraphQL errors; transport
                 // failures and malformed bodies are retried next time.
                 let clean = parsed
@@ -1196,6 +1218,17 @@ mod tests {
         assert!(titles.iter().any(|s| s == "Silent Witch"));
         assert!(titles.iter().any(|s| s == "沉默魔女的秘密"));
         assert_eq!(titles.iter().filter(|s| s.as_str() == "Silent Witch").count(), 1);
+    }
+
+    #[test]
+    fn japanese_slash_alias_is_tried_before_localized_titles() {
+        let titles = title_fallbacks(
+            "世界最强的魔女，就此开始 / 世界最强魔女，始动世界最强魔女，始动 〜在只有我能看到『攻略网站』的世界自由过活〜 / 世界最強の魔女、始めました ～私だけ『攻略サイト』を見れる世界で自由に生きます～",
+            "世界最强魔女，始动",
+        );
+        assert!(titles.first().is_some_and(|title| title.contains("世界最強の魔女")));
+        assert!(titles.iter().any(|title| title == "世界最强魔女"));
+        assert!(titles.iter().any(|title| title == "世界最强魔女，始动"));
     }
 
     const DETAIL_JSON_SKIP: &str = r#"{"code":1,"msg":"获取成功","info":{"vod_id":27221,"vod_name":"测试番剧","vod_sub":"どうも、好きな人に惚れ薬を依頼された魔女です。","vod_play_from":"cht","vod_play_url":"01$https://akua.girigirilove.com/a/01/playlist.m3u8#02$https://akua.girigirilove.com/a/02/playlist.m3u8"}}"#;
