@@ -161,7 +161,10 @@ fn title_fallbacks(sub: &str, name: &str) -> Vec<String> {
         for (i, c) in source.char_indices() {
             if c == ',' || c == '，' {
                 let tail = source[i + c.len_utf8()..].trim_start();
-                if tail.chars().next().is_some_and(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch)) {
+                // An alias may start with Latin text followed by CJK (e.g.
+                // "BASTARD！！暗黑破坏神"). Inspect only this comma-delimited part.
+                let next_alias = tail.split([',', '，', '|', '｜', '\n', '\r']).next().unwrap_or("");
+                if next_alias.chars().any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch)) {
                     add(&source[..i]);
                     break;
                 }
