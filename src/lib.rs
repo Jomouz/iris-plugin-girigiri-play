@@ -1050,7 +1050,7 @@ impl GirigiriPlugin {
                     ),
                 )),
             },
-            HostEvent::Command { id, .. } if id == "toggle_auto_skip" => {
+            HostEvent::Command { id, .. } | HostEvent::Action { id, .. } if id == "toggle_auto_skip" => {
                 self.manual_skip = !self.manual_skip;
                 if !self.manual_skip {
                     if let Some(active) = self.active_skip.as_mut() {
