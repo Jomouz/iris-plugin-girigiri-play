@@ -49,7 +49,7 @@ pub struct AniListIds {
 /// GraphQL request body for AniList's public search endpoint.
 pub fn anilist_query_body(search: &str) -> Value {
     iris_plugin_sdk::serde_json::json!({
-        "query": "query ($search: String) { Page(perPage: 5) { media(search: $search, type: ANIME) { id idMal episodes format title { native romaji english } } } }",
+        "query": "query ($search: String) { Page(perPage: 5) { media(search: $search, type: ANIME) { id idMal episodes format title { native romaji english } synonyms } } }",
         "variables": { "search": search }
     })
 }
@@ -113,6 +113,13 @@ pub fn pick_anilist_ids(body: &Value, query: &str, episode: usize) -> Option<Ani
                 }
             }
         }
+        if let Some(synonyms) = item.get("synonyms").and_then(Value::as_array) {
+            for synonym in synonyms.iter().filter_map(Value::as_str) {
+                if normalize_title(synonym) == query_norm {
+                    title_score = title_score.max(100);
+                }
+            }
+        }
         if title_score == 0 {
             continue;
         }
@@ -140,24 +147,6 @@ pub fn pick_anilist_ids(body: &Value, query: &str, episode: usize) -> Option<Ani
         };
         if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
             best = Some((score, ids));
-        }
-    }
-    // AniList searches localized titles too, but its title fields only expose
-    // native/romaji/English. A Chinese search can therefore return the correct
-    // sole result without any textual overlap. Accept only an unambiguous
-    // single TV result with a known episode count covering this episode.
-    if best.is_none() && media.len() == 1 {
-        let item = &media[0];
-        let format_ok = item.get("format").and_then(Value::as_str) == Some("TV");
-        let episode_ok = item.get("episodes").and_then(Value::as_u64)
-            .is_some_and(|count| count >= episode as u64);
-        if format_ok && episode_ok {
-            if let Some(id) = item.get("id").and_then(Value::as_u64).filter(|id| *id > 0) {
-                return Some(AniListIds {
-                    anilist_id: Some(id),
-                    mal_id: item.get("idMal").and_then(Value::as_u64).filter(|id| *id > 0),
-                });
-            }
         }
     }
     best.map(|(_, ids)| ids)
@@ -402,15 +391,13 @@ mod tests {
     }
 
     #[test]
-    fn accepts_unique_localized_anilist_result_but_not_ambiguous_results() {
+    fn accepts_exact_localized_anilist_synonym_but_rejects_unrelated_results() {
         let item = json!({"id":148109,"idMal":51706,"episodes":12,"format":"TV",
-            "title":{"native":"勇者が死んだ！","romaji":"Yuusha ga Shinda!","english":"The Legendary Hero is Dead!"}});
+            "title":{"native":"勇者が死んだ！","romaji":"Yuusha ga Shinda!","english":"The Legendary Hero is Dead!"},"synonyms":["勇者死了！"]});
         let body = json!({"data":{"Page":{"media":[item.clone()]}}});
         assert_eq!(pick_anilist_ids(&body, "勇者死了！", 7),
             Some(AniListIds { anilist_id: Some(148109), mal_id: Some(51706) }));
-        assert!(pick_anilist_ids(&body, "勇者死了！", 13).is_none());
-        let ambiguous = json!({"data":{"Page":{"media":[item.clone(),item]}}});
-        assert!(pick_anilist_ids(&ambiguous, "勇者死了！", 7).is_none());
+        assert!(pick_anilist_ids(&body, "完全无关的动画", 7).is_none());
     }
 
     #[test]
