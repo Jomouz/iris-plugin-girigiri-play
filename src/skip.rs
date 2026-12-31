@@ -74,9 +74,9 @@ pub fn introdb_url(ids: &AniListIds, episode: usize) -> Option<String> {
     }
 }
 
-/// Pick the AniList entry whose title actually matches `query`.
-/// Candidates without any title relation are rejected so a loose search can
-/// never apply another show's skip times.
+/// Pick an AniList entry only when its title has a sufficiently strong
+/// relation to the query. Short substring matches are rejected to avoid
+/// confusing similarly named shows or season entries.
 pub fn pick_anilist_ids(body: &Value, query: &str, episode: usize) -> Option<AniListIds> {
     let media = body
         .get("data")?
@@ -87,69 +87,80 @@ pub fn pick_anilist_ids(body: &Value, query: &str, episode: usize) -> Option<Ani
     if query_norm.is_empty() || episode == 0 {
         return None;
     }
+
     let mut best: Option<(i32, AniListIds)> = None;
+    let mut ambiguous = false;
     for item in media {
         let Some(anilist_id) = item.get("id").and_then(Value::as_u64) else {
             continue;
         };
-        let mal_id = item
-            .get("idMal")
-            .and_then(Value::as_u64)
-            .filter(|&id| id > 0);
+        let mal_id = item.get("idMal").and_then(Value::as_u64).filter(|&id| id > 0);
         let mut title_score = 0i32;
+
         if let Some(title) = item.get("title") {
             for key in ["native", "romaji", "english"] {
-                let Some(text) = title.get(key).and_then(Value::as_str) else {
-                    continue;
-                };
-                let norm = normalize_title(text);
-                if norm.is_empty() {
-                    continue;
-                }
-                if norm == query_norm {
-                    title_score = title_score.max(100);
-                } else if norm.contains(&query_norm) || query_norm.contains(&norm) {
-                    title_score = title_score.max(30);
+                if let Some(text) = title.get(key).and_then(Value::as_str) {
+                    title_score = title_score.max(title_match_score(&query_norm, &normalize_title(text)));
                 }
             }
         }
         if let Some(synonyms) = item.get("synonyms").and_then(Value::as_array) {
             for synonym in synonyms.iter().filter_map(Value::as_str) {
-                if normalize_title(synonym) == query_norm {
-                    title_score = title_score.max(100);
-                }
+                title_score = title_score.max(title_match_score(&query_norm, &normalize_title(synonym)));
             }
         }
         if title_score == 0 {
             continue;
         }
+
         let mut score = title_score;
-        if mal_id.is_some() {
-            score += 20;
-        } else {
-            score -= 5;
-        }
+        if mal_id.is_some() { score += 20; } else { score -= 5; }
         if let Some(episodes) = item.get("episodes").and_then(Value::as_u64) {
-            if episodes >= episode as u64 {
-                score += 10;
-            } else {
-                score -= 30;
-            }
+            if episodes >= episode as u64 { score += 10; } else { score -= 30; }
         }
         if let Some(format) = item.get("format").and_then(Value::as_str)
             && matches!(format, "TV" | "TV_SHORT" | "OVA" | "ONA")
         {
             score += 5;
         }
-        let ids = AniListIds {
-            anilist_id: Some(anilist_id),
-            mal_id,
-        };
-        if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
-            best = Some((score, ids));
+
+        let ids = AniListIds { anilist_id: Some(anilist_id), mal_id };
+        match best {
+            None => {
+                best = Some((score, ids));
+                ambiguous = false;
+            }
+            Some((best_score, best_ids)) if score > best_score => {
+                best = Some((score, ids));
+                ambiguous = false;
+            }
+            Some((best_score, best_ids)) if score == best_score && best_ids != ids => {
+                ambiguous = true;
+            }
+            _ => {}
         }
     }
-    best.map(|(_, ids)| ids)
+    if ambiguous { None } else { best.map(|(_, ids)| ids) }
+}
+
+/// Exact title/synonym matches are preferred. Partial matches are allowed only
+/// when the shared substring is long and represents most of the shorter title.
+fn title_match_score(query: &str, candidate: &str) -> i32 {
+    if query.is_empty() || candidate.is_empty() {
+        return 0;
+    }
+    if query == candidate {
+        return 120;
+    }
+    let shorter = query.len().min(candidate.len());
+    let longer = query.len().max(candidate.len());
+    if shorter >= 8
+        && shorter * 100 >= longer * 65
+        && (query.contains(candidate) || candidate.contains(query))
+    {
+        return 60;
+    }
+    0
 }
 
 /// Case- and punctuation-insensitive title comparison key.
