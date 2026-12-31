@@ -190,8 +190,15 @@ pub fn extract_introdb_ranges(body: &Value) -> Vec<SkipSpan> {
             continue;
         };
         for item in items {
-            let Some(start_ms) = item.get("start_ms").and_then(Value::as_u64) else {
-                continue;
+            // TheIntroDB v4 uses null to mean that an intro starts at the
+            // beginning of the media. Credits may also have a null end (handled below).
+            let start_ms = match item.get("start_ms") {
+                Some(Value::Null) | None if kind == SkipType::Op => 0,
+                Some(value) => match value.as_u64() {
+                    Some(value) => value,
+                    None => continue,
+                },
+                None => continue,
             };
             let end_ms = match item.get("end_ms") {
                 Some(value) if value.is_u64() => value.as_u64().unwrap_or(0),
@@ -388,6 +395,14 @@ mod tests {
         let unknown = json!({"results":[{"interval":{"startTime":1.0,"endTime":20.0},"skipType":"recap"}]});
         assert!(extract_aniskip_ranges(&unknown).is_empty());
         assert!(extract_aniskip_ranges(&json!({"found":false,"results":[]})).is_empty());
+    }
+
+    #[test]
+    fn treats_null_intro_start_as_the_beginning_of_the_media() {
+        let body = json!({"intro":[{"start_ms":null,"end_ms":90_000}]});
+        let spans = extract_introdb_ranges(&body);
+        assert_eq!(spans.len(), 1);
+        assert_eq!((spans[0].start_ms, spans[0].end_ms), (0, 90_000));
     }
 
     #[test]
