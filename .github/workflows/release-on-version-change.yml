@@ -44,7 +44,7 @@ jobs:
           lock = tomllib.loads(Path("Cargo.lock").read_text(encoding="utf-8"))
 
           version = plugin["version"]
-          if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+          if not re.fullmatch(r"\\d+\\.\\d+\\.\\d+", version):
               raise SystemExit(f"plugin.json version must be stable semver X.Y.Z, got: {version}")
 
           package_name = cargo["package"]["name"]
@@ -65,7 +65,7 @@ jobs:
           ).splitlines()
           parsed_tags = []
           for tag in tags:
-              match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag)
+              match = re.fullmatch(r"v(\\d+)\\.(\\d+)\\.(\\d+)", tag)
               if match:
                   parsed_tags.append((tuple(map(int, match.groups())), tag))
 
@@ -82,8 +82,8 @@ jobs:
               reason = f"New version detected: {exact_tag}"
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"version={version}\n")
-              output.write(f"should_release={should_release}\n")
+              output.write(f"version={version}\\n")
+              output.write(f"should_release={should_release}\\n")
           print(reason)
           PY
 
@@ -93,16 +93,16 @@ jobs:
 
       - name: Build and pack
         if: steps.version.outputs.should_release == 'true'
-        run: python3 -B pack.py --release-tag "v\${{ steps.version.outputs.version }}"
+        run: python3 -B pack.py --release-tag "v${{ steps.version.outputs.version }}"
 
       - name: Publish GitHub Release
         if: steps.version.outputs.should_release == 'true'
         env:
-          GH_TOKEN: \${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v\${{ steps.version.outputs.version }}" \
-            dist/*.irisplugin dist/SHA256SUMS \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "v\${{ steps.version.outputs.version }}" \
+          gh release create "v${{ steps.version.outputs.version }}" \\
+            dist/*.irisplugin dist/SHA256SUMS \\
+            --repo "$GITHUB_REPOSITORY" \\
+            --target "$GITHUB_SHA" \\
+            --title "v${{ steps.version.outputs.version }}" \\
             --generate-notes
