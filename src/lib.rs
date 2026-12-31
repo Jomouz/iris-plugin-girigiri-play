@@ -1935,4 +1935,36 @@ mod tests {
         assert!(super::title_fallbacks("Title", "Title").is_empty());
     }
 
+    #[test]
+    fn toggle_preserves_markers_and_rearms_after_seek() {
+        let mut plugin = GirigiriPlugin::default();
+        let mut host = MockHost::default();
+        plugin.caps = Caps { control_playback: true, read_state: true, notifications: false };
+        let generation = Generation { media: Id(7), ..Generation::default() };
+        plugin.active_skip = Some(ActiveSkip {
+            media: generation.media,
+            seek: generation.seek,
+            cursor: skip::SkipCursor::new(vec![skip::SkipSpan {
+                kind: skip::SkipType::Op, start_ms: 60_000, end_ms: 120_000,
+            }]),
+        });
+        plugin.on_event(&mut host, HostEvent::Command {
+            id: "toggle_auto_skip".into(), snapshot: None,
+        }).unwrap();
+        assert!(plugin.manual_skip);
+        assert!(plugin.on_tick(generation, 65.0, 1000.0, false).is_empty());
+        assert!(plugin.active_skip.is_some());
+        plugin.on_event(&mut host, HostEvent::Command {
+            id: "toggle_auto_skip".into(), snapshot: None,
+        }).unwrap();
+        assert!(!plugin.manual_skip);
+        assert!(matches!(plugin.on_tick(generation, 65.0, 1000.0, false).as_slice(),
+            [HostCommand::SeekAbsolute { seconds }] if *seconds == 120.0));
+        assert!(plugin.on_tick(generation, 66.0, 1000.0, false).is_empty());
+        let mut seeked = generation;
+        seeked.seek = Id(1);
+        assert!(matches!(plugin.on_tick(seeked, 70.0, 1000.0, false).as_slice(),
+            [HostCommand::SeekAbsolute { seconds }] if *seconds == 120.0));
+    }
+
 }
