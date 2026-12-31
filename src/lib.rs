@@ -1233,6 +1233,17 @@ mod tests {
         assert_eq!(titles.iter().filter(|s| s.as_str() == "Silent Witch").count(), 1);
     }
 
+    #[test]
+    fn japanese_slash_alias_is_tried_before_localized_titles() {
+        let titles = title_fallbacks(
+            "世界最强的魔女，就此开始 / 世界最强魔女，始动世界最强魔女，始动 〜在只有我能看到『攻略网站』的世界自由过活〜 / 世界最強の魔女、始めました ～私だけ『攻略サイト』を見れる世界で自由に生きます～",
+            "世界最强魔女，始动",
+        );
+        assert!(titles.first().is_some_and(|title| title.contains("世界最強の魔女")));
+        assert!(titles.iter().any(|title| title == "世界最强魔女"));
+        assert!(titles.iter().any(|title| title == "世界最强魔女，始动"));
+    }
+
     const DETAIL_JSON_SKIP: &str = r#"{"code":1,"msg":"获取成功","info":{"vod_id":27221,"vod_name":"测试番剧","vod_sub":"どうも、好きな人に惚れ薬を依頼された魔女です。","vod_play_from":"cht","vod_play_url":"01$https://akua.girigirilove.com/a/01/playlist.m3u8#02$https://akua.girigirilove.com/a/02/playlist.m3u8"}}"#;
 
     const ANILIST_HIT: &str = r#"{"data":{"Page":{"media":[{"id":207191,"idMal":63409,"episodes":12,"format":"TV","title":{"native":"どうも、好きな人に惚れ薬を依頼された魔女です。","romaji":"Doumo, Suki na Hito ni Horegusuri wo Irai Sareta Majo desu.","english":null}}]}}}"#;
