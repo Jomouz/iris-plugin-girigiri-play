@@ -98,6 +98,7 @@ struct ResolveJob {
     /// Title query for AniList (`vod_sub`, falling back to `vod_name`).
     title: String,
     vod_name: String,
+    fallback_titles: Vec<String>,
     url: String,
     playlist: Vec<PlaylistEntry>,
     /// AniSkip / TheIntroDB requests still in flight.
@@ -137,6 +138,23 @@ pub struct GirigiriPlugin {
     caps: Caps,
     pending_skip: Option<PendingSkip>,
     active_skip: Option<ActiveSkip>,
+}
+
+/// GiriGiri sometimes concatenates several aliases in vod_sub. Search the
+/// individual aliases before the localized name, preserving their order.
+fn title_fallbacks(sub: &str, name: &str) -> Vec<String> {
+    let mut titles = Vec::new();
+    for candidate in sub.split([',', '，', '|', '｜', '\n', '\r'])
+        .chain(std::iter::once(name))
+        .map(str::trim)
+    {
+        if !candidate.is_empty() && candidate != sub.trim()
+            && !titles.iter().any(|s: &String| s.eq_ignore_ascii_case(candidate))
+        {
+            titles.push(candidate.to_string());
+        }
+    }
+    titles
 }
 
 impl GirigiriPlugin {
@@ -533,6 +551,7 @@ impl GirigiriPlugin {
                 via_url,
                 title,
                 vod_name,
+                fallback_titles: Vec::new(),
                 url,
                 playlist,
                 lookups: 0,
@@ -554,6 +573,7 @@ impl GirigiriPlugin {
                 target,
                 via_url,
                 title: title.clone(),
+                fallback_titles: title_fallbacks(&title, &vod_name),
                 vod_name,
                 url,
                 playlist,
@@ -637,12 +657,15 @@ impl GirigiriPlugin {
         else {
             return Vec::new();
         };
-        // A subtitle may be a synopsis rather than the series title.
-        // Retry once with the main title before giving up.
+        // Search each alias separately, then the localized title. Never retry
+        // the same query; a failed transport must not be treated as a miss.
         if cache && ids.is_none() {
-            let fallback = self.jobs.get(&job_id)
-                .map(|job| job.vod_name.trim().to_string())
-                .filter(|name| !name.is_empty() && name != &title);
+            let fallback = self.jobs.get_mut(&job_id)
+                .and_then(|job| if job.fallback_titles.is_empty() {
+                    None
+                } else {
+                    Some(job.fallback_titles.remove(0))
+                });
             if let Some(fallback) = fallback {
                 self.debug(format!("job={job_id} AniList fallback {:?} -> {:?}", title, fallback));
                 if let Some(job) = self.jobs.get_mut(&job_id) {
@@ -1863,4 +1886,16 @@ mod tests {
             .unwrap();
         assert!(cmds.is_empty());
     }
+    #[test]
+    fn multilingual_aliases_are_separate_and_deduplicated() {
+        let titles = super::title_fallbacks(
+            "Bastard!! Heavy Metal, Dark Fantasy,BASTARD！！暗黑破坏神 BASTARD!! ―暗黒の破壊神―",
+            "BASTARD！！暗黑破坏神",
+        );
+        assert_eq!(titles[0], "Bastard!! Heavy Metal");
+        assert_eq!(titles[1], "Dark Fantasy");
+        assert_eq!(titles.last().unwrap(), "BASTARD！！暗黑破坏神");
+        assert!(super::title_fallbacks("Title", "Title").is_empty());
+    }
+
 }
