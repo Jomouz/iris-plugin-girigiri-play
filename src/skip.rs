@@ -57,7 +57,7 @@ pub fn anilist_query_body(search: &str) -> Value {
 /// AniSkip's public skip-times endpoint (episode is 1-based).
 pub fn aniskip_url(mal_id: u64, episode: usize) -> String {
     format!(
-        "{ANISKIP_URL_PREFIX}{mal_id}/{episode}?types%5B%5D=op&types%5B%5D=ed&types%5B%5D=mixed-op&types%5B%5D=mixed-ed&episodeLength=0"
+        "{ANISKIP_URL_PREFIX}{mal_id}/{episode}?types=op&types=ed&types=mixed-op&types=mixed-ed&episodeLength=0"
     )
 }
 
@@ -501,7 +501,8 @@ mod tests {
         assert_eq!(introdb_url(&AniListIds::default(), 1), None);
         let url = aniskip_url(63_409, 2);
         assert!(url.starts_with("https://api.aniskip.com/v2/skip-times/63409/2?"));
-        assert!(url.contains("types%5B%5D=op") && url.contains("types%5B%5D=ed"));
+        assert!(url.contains("types=op") && url.contains("types=ed"));
+        assert!(!url.contains("types%5B%5D"));
     }
 
     #[test]
