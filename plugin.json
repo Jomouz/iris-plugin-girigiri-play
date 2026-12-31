@@ -1,18 +1,21 @@
 {
   "id": "girigiri.player",
   "name": "GiriGiri 播放",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "api_version": "0.0.3",
   "protocol": 2,
   "abi": 2,
   "author": "",
-  "description": "解析 GiriGiri 番剧播放页并提供原生选集列表，支持连续播放下一集。",
+  "description": "解析 GiriGiri 番剧播放页并提供原生选集列表，支持连续播放下一集与 OP/ED 标记及自动跳过。",
   "entry": "plugin.wasm",
   "permissions": [
     "media_source",
     "url_resolver",
     "net_http",
-    "notifications"
+    "notifications",
+    "control_playback",
+    "read_state",
+    "ui_toolbar"
   ],
   "network": {
     "net_hosts": [
@@ -33,6 +36,33 @@
         "ports": [
           443
         ]
+      },
+      {
+        "host": "graphql.anilist.co",
+        "schemes": [
+          "https"
+        ],
+        "ports": [
+          443
+        ]
+      },
+      {
+        "host": "api.aniskip.com",
+        "schemes": [
+          "https"
+        ],
+        "ports": [
+          443
+        ]
+      },
+      {
+        "host": "api.theintrodb.org",
+        "schemes": [
+          "https"
+        ],
+        "ports": [
+          443
+        ]
       }
     ]
   },
@@ -45,6 +75,11 @@
       "id": "open",
       "title": "GiriGiri：如何打开播放页链接",
       "subtitle": "提示用 Iris 的 Ctrl+U 打开链接，自动解析真实 m3u8 播放"
+    },
+    {
+      "id": "toggle_auto_skip",
+      "title": "GiriGiri：切换 OP/ED 自动跳过",
+      "subtitle": "开启自动跳过或关闭后手动点击时间轴标记；默认开启"
     }
   ],
   "sources": [
