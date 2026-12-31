@@ -127,6 +127,7 @@ struct ActiveSkip {
 #[derive(Default)]
 pub struct GirigiriPlugin {
     pending: BTreeMap<Id, Pending>,
+    debug_logs: Vec<HostCommand>,
     jobs: BTreeMap<u64, ResolveJob>,
     next_job: u64,
     /// AniList title lookup results keyed by the exact search title.
@@ -139,6 +140,13 @@ pub struct GirigiriPlugin {
 }
 
 impl GirigiriPlugin {
+    fn debug(&mut self, message: impl Into<String>) {
+        self.debug_logs.push(iris_plugin_sdk::ui::log(
+            iris_plugin_sdk::api::v2::wire::LogLevel::Info,
+            format!("[GiriGiri Skip] {}", message.into()),
+        ));
+    }
+
     fn begin(
         &mut self,
         host: &mut impl Host,
@@ -160,6 +168,7 @@ impl GirigiriPlugin {
                 None,
             )];
         }
+        self.debug(format!("resolve vod_id={} source={} episode={}", target.vod_id, target.source_index, target.episode_index + 1));
         let url = format!("{}?vod_id={}", DETAIL_ENDPOINT, target.vod_id);
         let headers = vec![
             ("Accept".to_string(), "application/json".to_string()),
@@ -363,6 +372,7 @@ impl GirigiriPlugin {
                     ),
                     _ => None,
                 };
+                self.debug(format!("job={job} AniList HTTP {status} ids={ids:?} response={}", String::from_utf8_lossy(&body).chars().take(4000).collect::<String>()));
                 // Only cache a clean 200 response without GraphQL errors; transport
                 // failures and malformed bodies are retried next time.
                 let clean = parsed
@@ -371,6 +381,7 @@ impl GirigiriPlugin {
                 self.finish_anilist(host, job, ids, clean)
             }
             FetchPurpose::AniSkip { job } => {
+                self.debug(format!("job={job} AniSkip HTTP {status} response={}", String::from_utf8_lossy(&body).chars().take(4000).collect::<String>()));
                 let spans = if status == 200 {
                     match iris_plugin_sdk::serde_json::from_slice::<Value>(&body) {
                         Ok(value) => skip::extract_aniskip_ranges(&value),
@@ -389,6 +400,7 @@ impl GirigiriPlugin {
                 self.finish_lookup(job, SkipSource::AniSkip, spans)
             }
             FetchPurpose::IntroDb { job } => {
+                self.debug(format!("job={job} TheIntroDB HTTP {status} response={}", String::from_utf8_lossy(&body).chars().take(4000).collect::<String>()));
                 let spans = if status == 200 {
                     match iris_plugin_sdk::serde_json::from_slice::<Value>(&body) {
                         Ok(value) => skip::extract_introdb_ranges(&value),
@@ -416,6 +428,7 @@ impl GirigiriPlugin {
         purpose: FetchPurpose,
         message: String,
     ) -> Vec<HostCommand> {
+        self.debug(format!("fetch failed: {message}"));
         match purpose {
             FetchPurpose::Detail { request_id, .. } => {
                 Self::fail(request_id, SourceErrorKind::Network, message)
@@ -505,6 +518,7 @@ impl GirigiriPlugin {
             .filter(|s| !s.is_empty())
             .unwrap_or(vod_name.as_str())
             .to_string();
+        self.debug(format!("detail vod_id={} vod_name={:?} vod_sub={:?} query={:?} episode={}", target.vod_id, vod_name, info.get("vod_sub"), title, target.episode_index + 1));
         let playlist = resolve::extract_playlist_entries(info, target.source_index, &target.vod_id);
 
         let cache_key = (
@@ -526,6 +540,7 @@ impl GirigiriPlugin {
                 introdb: Vec::new(),
                 degraded: false,
             };
+            self.debug(format!("skip cache hit vod_id={} spans={:?}", job.target.vod_id, spans));
             return self.emit_stream(job, spans);
         }
 
@@ -564,8 +579,10 @@ impl GirigiriPlugin {
             return self.complete_job(job_id);
         }
         if let Some(ids) = self.ids_cache.get(&title).copied() {
+            self.debug(format!("AniList cache query={:?} ids={:?}", title, ids));
             return self.start_providers(host, job_id, ids, episode);
         }
+        self.debug(format!("AniList search query={:?} episode={}", title, episode));
         let body = skip::anilist_query_body(&title);
         let Ok(bytes) = iris_plugin_sdk::serde_json::to_vec(&body) else {
             return self.complete_job(job_id);
@@ -638,6 +655,7 @@ impl GirigiriPlugin {
         episode: usize,
     ) -> Vec<HostCommand> {
         let mut lookups = 0usize;
+        self.debug(format!("job={job_id} providers ids={ids:?} episode={episode}"));
         if let Some(ids) = ids {
             if let Some(mal_id) = ids.mal_id
                 && self.submit_get(
@@ -666,6 +684,7 @@ impl GirigiriPlugin {
     }
 
     fn submit_get(&mut self, host: &mut impl Host, url: String, purpose: FetchPurpose) -> bool {
+        self.debug(format!("provider GET {url}"));
         let task = Task::HttpStart {
             method: "GET".to_string(),
             url,
@@ -722,6 +741,7 @@ impl GirigiriPlugin {
             return Vec::new();
         };
         let spans = skip::merge_ranges(job.aniskip.clone(), job.introdb.clone());
+        self.debug(format!("complete vod_id={} episode={} aniskip={:?} introdb={:?} merged={:?} degraded={}", job.target.vod_id, job.target.episode_index + 1, job.aniskip, job.introdb, spans, job.degraded));
         if !job.degraded {
             self.skip_cache.insert(
                 (
@@ -902,8 +922,17 @@ impl GirigiriPlugin {
         host: &mut H,
         event: HostEvent<Value>,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
+        let result = self.handle_event(host, event);
+        result.map(|mut commands| {
+            let mut logs = std::mem::take(&mut self.debug_logs);
+            logs.append(&mut commands);
+            logs
+        })
+    }
+
+    fn handle_event<H: Host>(&mut self, host: &mut H, event: HostEvent<Value>) -> Result<Vec<HostCommand>, ErrorCode> {
         match event {
-            HostEvent::Window { body, .. } => self.on_event(host, *body),
+            HostEvent::Window { body, .. } => self.handle_event(host, *body),
             HostEvent::Init { capabilities, .. } => {
                 self.caps = Caps {
                     control_playback: capabilities.contains(&Capability::ControlPlayback),
