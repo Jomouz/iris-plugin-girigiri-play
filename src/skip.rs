@@ -130,7 +130,7 @@ pub fn pick_anilist_ids(body: &Value, query: &str, episode: usize) -> Option<Ani
                 best = Some((score, ids));
                 ambiguous = false;
             }
-            Some((best_score, best_ids)) if score > best_score => {
+            Some((best_score, _)) if score > best_score => {
                 best = Some((score, ids));
                 ambiguous = false;
             }
@@ -404,6 +404,23 @@ mod tests {
 
     fn parse(raw: &str) -> Value {
         iris_plugin_sdk::serde_json::from_str(raw).unwrap()
+    }
+
+    #[test]
+    fn rejects_short_substring_matches_and_ambiguous_equal_candidates() {
+        let short = json!({"data":{"Page":{"media":[
+            {"id":1,"idMal":2,"episodes":12,"format":"TV",
+             "title":{"native":"世界最强魔女始动","romaji":null,"english":null},"synonyms":[]}
+        ]}}});
+        assert!(pick_anilist_ids(&short, "始动", 1).is_none());
+
+        let ambiguous = json!({"data":{"Page":{"media":[
+            {"id":10,"idMal":100,"episodes":12,"format":"TV",
+             "title":{"native":"同名作品","romaji":null,"english":null},"synonyms":[]},
+            {"id":11,"idMal":101,"episodes":12,"format":"TV",
+             "title":{"native":"同名作品","romaji":null,"english":null},"synonyms":[]}
+        ]}}});
+        assert!(pick_anilist_ids(&ambiguous, "同名作品", 1).is_none());
     }
 
     #[test]
