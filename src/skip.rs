@@ -461,6 +461,17 @@ mod tests {
     use super::*;
     use iris_plugin_sdk::serde_json::json;
 
+    #[test]
+    fn explicit_season_hint_disambiguates_shared_titles() {
+        let body = json!({"data":{"Page":{"media":[
+            {"id":1,"idMal":11,"episodes":12,"format":"TV","title":{"native":"同名作品","english":"Example Season 1"}},
+            {"id":2,"idMal":22,"episodes":12,"format":"TV","title":{"native":"同名作品","english":"Example Season 2"}}
+        ]}}});
+        assert!(pick_anilist_ids(&body, "同名作品", 1).is_none());
+        assert_eq!(pick_anilist_ids_with_hint(&body, "同名作品", 1, "同名作品第二季").unwrap().mal_id, Some(22));
+        assert_eq!(pick_anilist_ids_with_hint(&body, "同名作品", 1, "同名作品第一季").unwrap().mal_id, Some(11));
+    }
+
     const ANISKIP_OP_ONLY: &str = r#"{"found":true,"results":[{"interval":{"startTime":248.999,"endTime":337.212},"skipType":"op","skipId":"op","episodeLength":1420.109}]}"#;
     const ANISKIP_BOTH: &str = r#"{"found":true,"results":[{"interval":{"startTime":248.999,"endTime":337.212},"skipType":"op","skipId":"op","episodeLength":1420.109},{"interval":{"startTime":1330.372,"endTime":1419.67},"skipType":"ed","skipId":"ed","episodeLength":1420.109}]}"#;
     const INTRODB: &str = r#"{"tvdb_id":81797,"type":"tv","season":1,"episode":1,"intro":[{"start_ms":8883,"end_ms":114386}],"recap":[{"start_ms":0,"end_ms":0}],"credits":[{"start_ms":1375572,"end_ms":null}],"preview":[{"start_ms":1459000,"end_ms":1500000}]}"#;
