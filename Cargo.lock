@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "iris-plugin-girigiri"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "iris-plugin-sdk",
 ]
