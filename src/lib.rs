@@ -53,8 +53,9 @@ const MAX_LOG_BYTES: usize = 220;
 const MAX_LOGS_PER_EVENT: usize = 4;
 /// Keep the in-memory AniList cache bounded for long playback sessions.
 const MAX_ANILIST_CACHE_ENTRIES: usize = 64;
-/// After HTTP 429, skip this many subsequent AniList lookups before probing again.
-/// This is request-count based because the host HTTP API does not expose a clock or Retry-After timer.
+/// Wait before probing AniList again after a 429. The host clock is monotonic.
+const ANILIST_COOLDOWN_MS: u64 = 60_000;
+/// Fallback for hosts without clock support.
 const ANILIST_RATE_LIMIT_COOLDOWN: u8 = 3;
 
 #[derive(Clone, Copy, Default)]
@@ -144,7 +145,8 @@ pub struct GirigiriPlugin {
     /// AniList title lookup results keyed by the exact search title.
     /// `Some(ids)` is a hit; `None` is a definitive clean no-match for the primary title.
     ids_cache: BTreeMap<String, Option<skip::AniListIds>>,
-    /// Request-count cooldown after AniList rate limiting.
+    /// Monotonic deadline; use a bounded lookup-count fallback if clock is unavailable.
+    anilist_cooldown_until: Option<u64>,
     anilist_cooldown: u8,
     /// Final merged skip spans keyed by `(vod_id, source_index, episode_index)`.
     skip_cache: BTreeMap<(String, usize, usize), Vec<skip::SkipSpan>>,
@@ -517,8 +519,15 @@ impl GirigiriPlugin {
                         && value.pointer("/data/Page/media").and_then(Value::as_array).is_some()
                 });
                 if status == 429 {
-                    self.anilist_cooldown = self.anilist_cooldown.max(ANILIST_RATE_LIMIT_COOLDOWN);
-                    self.debug(format!("AniList rate limited; cooldown={} lookups", self.anilist_cooldown));
+                    if let Ok(now) = host.clock(true) {
+                        let deadline = now.0.saturating_add(ANILIST_COOLDOWN_MS);
+                        self.anilist_cooldown_until = Some(self.anilist_cooldown_until.unwrap_or(0).max(deadline));
+                        self.anilist_cooldown = 0;
+                        self.debug(format!("AniList rate limited; cooldown={}ms", ANILIST_COOLDOWN_MS));
+                    } else {
+                        self.anilist_cooldown = ANILIST_RATE_LIMIT_COOLDOWN;
+                        self.debug(format!("AniList rate limited; fallback cooldown={} lookups", self.anilist_cooldown));
+                    }
                 }
                 self.finish_anilist(host, job, ids, clean)
             }
@@ -735,6 +744,20 @@ impl GirigiriPlugin {
                     self.debug(format!("AniList negative cache hit query={:?}", title));
                     self.mark_degraded(job_id);
                     return self.complete_job(job_id);
+                }
+            }
+        }
+        if let Some(deadline) = self.anilist_cooldown_until {
+            match host.clock(true) {
+                Ok(now) if now.0 < deadline => {
+                    self.debug(format!("AniList cooldown; skip query={:?} remaining_ms={}", title, deadline - now.0));
+                    self.mark_degraded(job_id);
+                    return self.complete_job(job_id);
+                }
+                Ok(_) => self.anilist_cooldown_until = None,
+                Err(_) => {
+                    self.anilist_cooldown_until = None;
+                    self.anilist_cooldown = ANILIST_RATE_LIMIT_COOLDOWN;
                 }
             }
         }
