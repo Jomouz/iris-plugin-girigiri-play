@@ -203,7 +203,7 @@ fn title_fallbacks(sub: &str, name: &str) -> Vec<String> {
                     let prefix = part[..i].trim();
                     let suffix = part[i..].trim();
                     if !prefix.is_empty()
-                        && prefix.chars().any(|ch| ('\\u{3400}'..='\\u{9fff}').contains(&ch))
+                        && prefix.chars().any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch))
                         && has_kana(suffix)
                         && suffix.chars().filter(|ch| ch.is_alphanumeric()).count() >= 8
                     {
