@@ -195,6 +195,22 @@ fn title_fallbacks(sub: &str, name: &str) -> Vec<String> {
             }
             for part in segment.split([',', '，', '|', '｜', '\n', '\r']) {
                 add(part);
+                // A localized title may be followed by the original Japanese
+                // title without a slash. Prefer the complete Japanese suffix
+                // over splitting individual kanji or words inside the title.
+                for (i, c) in part.char_indices() {
+                    if !c.is_whitespace() { continue; }
+                    let prefix = part[..i].trim();
+                    let suffix = part[i..].trim();
+                    if !prefix.is_empty()
+                        && prefix.chars().any(|ch| ('\\u{3400}'..='\\u{9fff}').contains(&ch))
+                        && has_kana(suffix)
+                        && suffix.chars().filter(|ch| ch.is_alphanumeric()).count() >= 8
+                    {
+                        add(suffix);
+                        break;
+                    }
+                }
                 // Split Latin/CJK boundaries, not Japanese kana/kanji boundaries.
                 let mut runs = Vec::new();
                 let mut start = 0;
@@ -807,7 +823,8 @@ impl GirigiriPlugin {
             // A clean, well-formed search with no match is a reusable negative
             // result. Store it only under the primary title, after all aliases
             // have been tried; transient HTTP failures are never cached.
-            self.insert_anilist_cache(primary_title, None);
+            // A clean empty search may reflect an unindexed alias. Retry on
+            // a later episode rather than pinning a miss for the session.
             self.mark_degraded(job_id);
         } else {
             self.mark_degraded(job_id);
