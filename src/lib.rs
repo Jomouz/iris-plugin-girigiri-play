@@ -1643,6 +1643,43 @@ mod tests {
     }
 
     #[test]
+    fn anilist_cache_stores_hits_and_clean_misses_with_a_hard_limit() {
+        let mut plugin = GirigiriPlugin::default();
+        let ids = skip::AniListIds { anilist_id: Some(123), mal_id: Some(456) };
+        plugin.insert_anilist_cache("known hit".into(), Some(ids));
+        plugin.insert_anilist_cache("known miss".into(), None);
+        assert_eq!(plugin.ids_cache.get("known hit"), Some(&Some(ids)));
+        assert_eq!(plugin.ids_cache.get("known miss"), Some(&None));
+
+        for index in 0..(MAX_ANILIST_CACHE_ENTRIES + 8) {
+            plugin.insert_anilist_cache(format!("title-{index:03}"), None);
+        }
+        assert!(plugin.ids_cache.len() <= MAX_ANILIST_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn anilist_429_activates_a_bounded_lookup_cooldown_without_failing_playback() {
+        let mut plugin = GirigiriPlugin::default();
+        let mut host = MockHost::default();
+        let mut tasks = Vec::new();
+        plugin.on_event(
+            &mut host,
+            scoped_event(1, Generation::default(), resolve(
+                "https://ani.girigirilove.com/play/27221?sourceIndex=0&episodeIndex=0"
+            )),
+        ).unwrap();
+        let (detail_op, _) = host.pop();
+        let cmds = drive_response(&mut plugin, &mut host, &mut tasks, detail_op, 200, DETAIL_JSON_SKIP);
+        assert!(cmds.is_empty());
+        let (al_op, _) = host.pop();
+        let cmds = drive_response(&mut plugin, &mut host, &mut tasks, al_op, 429, "rate limited");
+        assert!(matches!(cmds.as_slice(), [HostCommand::ResolveStream { media, .. }] if media.skip.is_empty()));
+        assert_eq!(plugin.anilist_cooldown, ANILIST_RATE_LIMIT_COOLDOWN);
+        assert!(plugin.pending.is_empty());
+        assert!(plugin.jobs.is_empty());
+    }
+
+    #[test]
     fn opened_stream_auto_skips_each_range_once_and_never_while_paused() {
         let mut plugin = GirigiriPlugin::default();
         let mut host = MockHost::default();
