@@ -942,7 +942,9 @@ impl GirigiriPlugin {
         };
         let spans = skip::merge_ranges(job.aniskip.clone(), job.introdb.clone());
         self.debug(format!("complete vod_id={} episode={} aniskip={:?} introdb={:?} merged={:?} degraded={}", job.target.vod_id, job.target.episode_index + 1, job.aniskip, job.introdb, spans, job.degraded));
-        if !job.degraded {
+        // Empty provider results can be temporary or incomplete. Do not pin
+        // them for the lifetime of the plugin; later resolves may have data.
+        if !job.degraded && !spans.is_empty() {
             self.skip_cache.insert(
                 (
                     job.target.vod_id.clone(),
