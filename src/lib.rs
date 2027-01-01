@@ -656,7 +656,7 @@ impl GirigiriPlugin {
                 request_id,
                 target,
                 via_url,
-                title,
+                title: title.clone(),
                 vod_name,
                 primary_title: title.clone(),
                 fallback_titles: Vec::new(),
