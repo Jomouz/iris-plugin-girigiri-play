@@ -484,10 +484,11 @@ impl GirigiriPlugin {
                     None
                 };
                 let ids = match (&parsed, self.jobs.get(&job)) {
-                    (Some(parsed), Some(job_ref)) => skip::pick_anilist_ids(
+                    (Some(parsed), Some(job_ref)) => skip::pick_anilist_ids_with_hint(
                         parsed,
                         &job_ref.title,
                         job_ref.target.episode_index + 1,
+                        &job_ref.vod_name,
                     ),
                     _ => None,
                 };
