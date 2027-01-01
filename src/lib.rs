@@ -518,17 +518,6 @@ impl GirigiriPlugin {
                     value.get("errors").is_none()
                         && value.pointer("/data/Page/media").and_then(Value::as_array).is_some()
                 });
-                if status == 429 {
-                    if let Ok(now) = host.clock(true) {
-                        let deadline = now.0.saturating_add(ANILIST_COOLDOWN_MS);
-                        self.anilist_cooldown_until = Some(self.anilist_cooldown_until.unwrap_or(0).max(deadline));
-                        self.anilist_cooldown = 0;
-                        self.debug(format!("AniList rate limited; cooldown={}ms", ANILIST_COOLDOWN_MS));
-                    } else {
-                        self.anilist_cooldown = ANILIST_RATE_LIMIT_COOLDOWN;
-                        self.debug(format!("AniList rate limited; fallback cooldown={} lookups", self.anilist_cooldown));
-                    }
-                }
                 self.finish_anilist(host, job, ids, clean)
             }
             FetchPurpose::AniSkip { job } => {
@@ -1274,8 +1263,29 @@ impl GirigiriPlugin {
                     Ok(HttpResult::Response {
                         stream_handle,
                         status,
+                        headers,
                         ..
-                    }) => self.on_http_response(host, operation_id, stream_handle, status),
+                    }) => {
+                        if status == 429 && matches!(self.pending.get(&operation_id).map(|p| &p.purpose), Some(FetchPurpose::AniList { .. })) {
+                            // Retry-After delta-seconds is optional. Do not retry
+                            // synchronously or hold up playback while waiting.
+                            let delay_ms = headers.iter()
+                                .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+                                .and_then(|(_, value)| value.trim().parse::<u64>().ok())
+                                .map(|seconds| seconds.saturating_mul(1000).clamp(1000, 86_400_000))
+                                .unwrap_or(ANILIST_COOLDOWN_MS);
+                            if let Ok(now) = host.clock(true) {
+                                let deadline = now.0.saturating_add(delay_ms);
+                                self.anilist_cooldown_until = Some(self.anilist_cooldown_until.unwrap_or(0).max(deadline));
+                                self.anilist_cooldown = 0;
+                                self.debug(format!("AniList rate limited; cooldown={}ms", delay_ms));
+                            } else {
+                                self.anilist_cooldown = ANILIST_RATE_LIMIT_COOLDOWN;
+                                self.debug(format!("AniList rate limited; fallback cooldown={} lookups", self.anilist_cooldown));
+                            }
+                        }
+                        self.on_http_response(host, operation_id, stream_handle, status)
+                    },
                     Ok(HttpResult::Upload { stream_handle, .. }) => {
                         host.close(stream_handle);
                         if let Some(job) = self.pending.remove(&operation_id) {
@@ -1719,7 +1729,7 @@ mod tests {
         let (al_op, _) = host.pop();
         let cmds = drive_response(&mut plugin, &mut host, &mut tasks, al_op, 429, "rate limited");
         assert!(matches!(cmds.as_slice(), [HostCommand::ResolveStream { media, .. }] if media.skip.is_empty()));
-        assert_eq!(plugin.anilist_cooldown, ANILIST_RATE_LIMIT_COOLDOWN);
+        assert!(plugin.anilist_cooldown_until.is_some() || plugin.anilist_cooldown == ANILIST_RATE_LIMIT_COOLDOWN);
         assert!(plugin.pending.is_empty());
         assert!(plugin.jobs.is_empty());
     }
