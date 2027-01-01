@@ -51,6 +51,12 @@ const MAX_PENDING: usize = 8;
 /// Keep diagnostic output comfortably below host command argument quotas.
 const MAX_LOG_BYTES: usize = 220;
 const MAX_LOGS_PER_EVENT: usize = 4;
+/// Keep the in-memory AniList cache bounded for long playback sessions.
+const MAX_ANILIST_CACHE_ENTRIES: usize = 64;
+/// Wait before probing AniList again after a 429. The host clock is monotonic.
+const ANILIST_COOLDOWN_MS: u64 = 60_000;
+/// Fallback for hosts without clock support.
+const ANILIST_RATE_LIMIT_COOLDOWN: u8 = 3;
 
 #[derive(Clone, Copy, Default)]
 struct Caps {
@@ -101,6 +107,8 @@ struct ResolveJob {
     /// Title query for AniList (`vod_sub`, falling back to `vod_name`).
     title: String,
     vod_name: String,
+    /// Original title used as the stable cache key even while trying aliases.
+    primary_title: String,
     fallback_titles: Vec<String>,
     url: String,
     playlist: Vec<PlaylistEntry>,
@@ -135,7 +143,11 @@ pub struct GirigiriPlugin {
     jobs: BTreeMap<u64, ResolveJob>,
     next_job: u64,
     /// AniList title lookup results keyed by the exact search title.
+    /// `Some(ids)` is a hit; `None` is a definitive clean no-match for the primary title.
     ids_cache: BTreeMap<String, Option<skip::AniListIds>>,
+    /// Monotonic deadline; use a bounded lookup-count fallback if clock is unavailable.
+    anilist_cooldown_until: Option<u64>,
+    anilist_cooldown: u8,
     /// Final merged skip spans keyed by `(vod_id, source_index, episode_index)`.
     skip_cache: BTreeMap<(String, usize, usize), Vec<skip::SkipSpan>>,
     caps: Caps,
@@ -185,6 +197,22 @@ fn title_fallbacks(sub: &str, name: &str) -> Vec<String> {
             }
             for part in segment.split([',', '，', '|', '｜', '\n', '\r']) {
                 add(part);
+                // A localized title may be followed by the original Japanese
+                // title without a slash. Prefer the complete Japanese suffix
+                // over splitting individual kanji or words inside the title.
+                for (i, c) in part.char_indices() {
+                    if !c.is_whitespace() { continue; }
+                    let prefix = part[..i].trim();
+                    let suffix = part[i..].trim();
+                    if !prefix.is_empty()
+                        && prefix.chars().any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch))
+                        && has_kana(suffix)
+                        && suffix.chars().filter(|ch| ch.is_alphanumeric()).count() >= 8
+                    {
+                        add(suffix);
+                        break;
+                    }
+                }
                 // Split Latin/CJK boundaries, not Japanese kana/kanji boundaries.
                 let mut runs = Vec::new();
                 let mut start = 0;
@@ -458,10 +486,11 @@ impl GirigiriPlugin {
                     None
                 };
                 let ids = match (&parsed, self.jobs.get(&job)) {
-                    (Some(parsed), Some(job_ref)) => skip::pick_anilist_ids(
+                    (Some(parsed), Some(job_ref)) => skip::pick_anilist_ids_with_hint(
                         parsed,
                         &job_ref.title,
                         job_ref.target.episode_index + 1,
+                        &job_ref.vod_name,
                     ),
                     _ => None,
                 };
@@ -485,9 +514,10 @@ impl GirigiriPlugin {
                 self.debug(format!("job={job} AniList HTTP {status} candidates={candidates:?} graphql_error={graphql_error} ids={ids:?} titles={candidate_titles:?}"));
                 // Only cache a clean 200 response without GraphQL errors; transport
                 // failures and malformed bodies are retried next time.
-                let clean = parsed
-                    .as_ref()
-                    .is_some_and(|value| value.get("errors").is_none());
+                let clean = parsed.as_ref().is_some_and(|value| {
+                    value.get("errors").is_none()
+                        && value.pointer("/data/Page/media").and_then(Value::as_array).is_some()
+                });
                 self.finish_anilist(host, job, ids, clean)
             }
             FetchPurpose::AniSkip { job } => {
@@ -641,8 +671,9 @@ impl GirigiriPlugin {
                 request_id,
                 target,
                 via_url,
-                title,
+                title: title.clone(),
                 vod_name,
+                primary_title: title.clone(),
                 fallback_titles: Vec::new(),
                 url,
                 playlist,
@@ -665,6 +696,7 @@ impl GirigiriPlugin {
                 target,
                 via_url,
                 title: title.clone(),
+                primary_title: title.clone(),
                 fallback_titles: title_fallbacks(&title, &vod_name),
                 vod_name,
                 url,
@@ -690,9 +722,39 @@ impl GirigiriPlugin {
         if title.is_empty() || episode == 0 {
             return self.complete_job(job_id);
         }
-        if let Some(Some(ids)) = self.ids_cache.get(&title).copied() {
-            self.debug(format!("AniList cache query={:?} ids={:?}", title, ids));
-            return self.start_providers(host, job_id, Some(ids), episode);
+        let cache_key = self.jobs.get(&job_id).map(|job| format!("{}\0{}", job.vod_name, title)).unwrap_or_else(|| title.clone());
+        if let Some(cached) = self.ids_cache.get(&cache_key).copied() {
+            match cached {
+                Some(ids) => {
+                    self.debug(format!("AniList cache hit query={:?} ids={:?}", title, ids));
+                    return self.start_providers(host, job_id, Some(ids), episode);
+                }
+                None => {
+                    self.debug(format!("AniList negative cache hit query={:?}", title));
+                    self.mark_degraded(job_id);
+                    return self.complete_job(job_id);
+                }
+            }
+        }
+        if let Some(deadline) = self.anilist_cooldown_until {
+            match host.clock(true) {
+                Ok(now) if now.0 < deadline => {
+                    self.debug(format!("AniList cooldown; skip query={:?} remaining_ms={}", title, deadline - now.0));
+                    self.mark_degraded(job_id);
+                    return self.complete_job(job_id);
+                }
+                Ok(_) => self.anilist_cooldown_until = None,
+                Err(_) => {
+                    self.anilist_cooldown_until = None;
+                    self.anilist_cooldown = ANILIST_RATE_LIMIT_COOLDOWN;
+                }
+            }
+        }
+        if self.anilist_cooldown > 0 {
+            self.anilist_cooldown -= 1;
+            self.debug(format!("AniList cooldown; skip query={:?} remaining={}", title, self.anilist_cooldown));
+            self.mark_degraded(job_id);
+            return self.complete_job(job_id);
         }
         self.debug(format!("AniList search query={:?} episode={}", title, episode));
         let body = skip::anilist_query_body(&title);
@@ -742,10 +804,10 @@ impl GirigiriPlugin {
         ids: Option<skip::AniListIds>,
         cache: bool,
     ) -> Vec<HostCommand> {
-        let Some((title, episode)) = self
+        let Some((title, primary_title, episode)) = self
             .jobs
             .get(&job_id)
-            .map(|job| (job.title.clone(), job.target.episode_index + 1))
+            .map(|job| (job.title.clone(), job.primary_title.clone(), job.target.episode_index + 1))
         else {
             return Vec::new();
         };
@@ -766,13 +828,36 @@ impl GirigiriPlugin {
                 return self.begin_skip_lookup(host, job_id, &fallback, episode);
             }
         }
-        if cache && ids.is_some() {
-            self.ids_cache.insert(title, ids);
+        if cache && let Some(ids) = ids {
+            // Cache both the matched alias and the original GiriGiri title so a
+            // later episode does not repeat the same alias-search sequence.
+            let vod_name = self.jobs.get(&job_id).map(|job| job.vod_name.clone()).unwrap_or_default();
+            self.insert_anilist_cache(format!("{vod_name}\0{title}"), Some(ids));
+            self.insert_anilist_cache(format!("{vod_name}\0{primary_title}"), Some(ids));
+        } else if cache {
+            // A clean, well-formed search with no match is a reusable negative
+            // result. Store it only under the primary title, after all aliases
+            // have been tried; transient HTTP failures are never cached.
+            // A clean empty search may reflect an unindexed alias. Retry on
+            // a later episode rather than pinning a miss for the session.
+            self.mark_degraded(job_id);
         } else {
-            // Do not permanently cache a failed match or an empty skip result.
             self.mark_degraded(job_id);
         }
         self.start_providers(host, job_id, ids, episode)
+    }
+
+    fn insert_anilist_cache(&mut self, title: String, ids: Option<skip::AniListIds>) {
+        if !self.ids_cache.contains_key(&title)
+            && self.ids_cache.len() >= MAX_ANILIST_CACHE_ENTRIES
+        {
+            // BTreeMap has no insertion-order eviction; remove a deterministic
+            // oldest-by-key entry to keep memory bounded without extra machinery.
+            if let Some(key) = self.ids_cache.keys().next().cloned() {
+                self.ids_cache.remove(&key);
+            }
+        }
+        self.ids_cache.insert(title, ids);
     }
 
     /// Launch AniSkip and TheIntroDB in parallel. Either may be unavailable; a job
@@ -872,7 +957,9 @@ impl GirigiriPlugin {
         };
         let spans = skip::merge_ranges(job.aniskip.clone(), job.introdb.clone());
         self.debug(format!("complete vod_id={} episode={} aniskip={:?} introdb={:?} merged={:?} degraded={}", job.target.vod_id, job.target.episode_index + 1, job.aniskip, job.introdb, spans, job.degraded));
-        if !job.degraded {
+        // Empty provider results can be temporary or incomplete. Do not pin
+        // them for the lifetime of the plugin; later resolves may have data.
+        if !job.degraded && !spans.is_empty() {
             self.skip_cache.insert(
                 (
                     job.target.vod_id.clone(),
@@ -1176,8 +1263,29 @@ impl GirigiriPlugin {
                     Ok(HttpResult::Response {
                         stream_handle,
                         status,
+                        headers,
                         ..
-                    }) => self.on_http_response(host, operation_id, stream_handle, status),
+                    }) => {
+                        if status == 429 && matches!(self.pending.get(&operation_id).map(|p| &p.purpose), Some(FetchPurpose::AniList { .. })) {
+                            // Retry-After delta-seconds is optional. Do not retry
+                            // synchronously or hold up playback while waiting.
+                            let delay_ms = headers.iter()
+                                .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+                                .and_then(|(_, value)| value.trim().parse::<u64>().ok())
+                                .map(|seconds| seconds.saturating_mul(1000).clamp(1000, 86_400_000))
+                                .unwrap_or(ANILIST_COOLDOWN_MS);
+                            if let Ok(now) = host.clock(true) {
+                                let deadline = now.0.saturating_add(delay_ms);
+                                self.anilist_cooldown_until = Some(self.anilist_cooldown_until.unwrap_or(0).max(deadline));
+                                self.anilist_cooldown = 0;
+                                self.debug(format!("AniList rate limited; cooldown={}ms", delay_ms));
+                            } else {
+                                self.anilist_cooldown = ANILIST_RATE_LIMIT_COOLDOWN;
+                                self.debug(format!("AniList rate limited; fallback cooldown={} lookups", self.anilist_cooldown));
+                            }
+                        }
+                        self.on_http_response(host, operation_id, stream_handle, status)
+                    },
                     Ok(HttpResult::Upload { stream_handle, .. }) => {
                         host.close(stream_handle);
                         if let Some(job) = self.pending.remove(&operation_id) {
@@ -1587,6 +1695,43 @@ mod tests {
             }
             other => panic!("expected ResolveStream, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn anilist_cache_stores_hits_and_clean_misses_with_a_hard_limit() {
+        let mut plugin = GirigiriPlugin::default();
+        let ids = skip::AniListIds { anilist_id: Some(123), mal_id: Some(456) };
+        plugin.insert_anilist_cache("known hit".into(), Some(ids));
+        plugin.insert_anilist_cache("known miss".into(), None);
+        assert_eq!(plugin.ids_cache.get("known hit"), Some(&Some(ids)));
+        assert_eq!(plugin.ids_cache.get("known miss"), Some(&None));
+
+        for index in 0..(MAX_ANILIST_CACHE_ENTRIES + 8) {
+            plugin.insert_anilist_cache(format!("title-{index:03}"), None);
+        }
+        assert!(plugin.ids_cache.len() <= MAX_ANILIST_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn anilist_429_activates_a_bounded_lookup_cooldown_without_failing_playback() {
+        let mut plugin = GirigiriPlugin::default();
+        let mut host = MockHost::default();
+        let mut tasks = Vec::new();
+        plugin.on_event(
+            &mut host,
+            scoped_event(1, Generation::default(), resolve(
+                "https://ani.girigirilove.com/play/27221?sourceIndex=0&episodeIndex=0"
+            )),
+        ).unwrap();
+        let (detail_op, _) = host.pop();
+        let cmds = drive_response(&mut plugin, &mut host, &mut tasks, detail_op, 200, DETAIL_JSON_SKIP);
+        assert!(cmds.is_empty());
+        let (al_op, _) = host.pop();
+        let cmds = drive_response(&mut plugin, &mut host, &mut tasks, al_op, 429, "rate limited");
+        assert!(matches!(cmds.as_slice(), [HostCommand::ResolveStream { media, .. }] if media.skip.is_empty()));
+        assert!(plugin.anilist_cooldown_until.is_some() || plugin.anilist_cooldown == ANILIST_RATE_LIMIT_COOLDOWN);
+        assert!(plugin.pending.is_empty());
+        assert!(plugin.jobs.is_empty());
     }
 
     #[test]

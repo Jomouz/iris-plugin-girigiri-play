@@ -1,7 +1,7 @@
 {
   "id": "girigiri.player",
   "name": "GiriGiri 播放",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "api_version": "0.0.3",
   "protocol": 2,
   "abi": 2,

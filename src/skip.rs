@@ -78,6 +78,41 @@ pub fn introdb_url(ids: &AniListIds, episode: usize) -> Option<String> {
 /// relation to the query. Short substring matches are rejected to avoid
 /// confusing similarly named shows or season entries.
 pub fn pick_anilist_ids(body: &Value, query: &str, episode: usize) -> Option<AniListIds> {
+    pick_anilist_ids_with_hint(body, query, episode, "")
+}
+
+/// Only explicit season labels are used as hints; an unnumbered title is
+/// never assumed to mean season one.
+fn season_hint(text: &str) -> Option<u32> {
+    let s = text.to_lowercase();
+    let chars: Vec<char> = s.chars().collect();
+    for i in 0..chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            let mut end = i;
+            while end < chars.len() && chars[end].is_ascii_digit() { end += 1; }
+            let before: String = chars[..start].iter().collect();
+            let after: String = chars[end..].iter().collect();
+            let b = before.trim_end();
+            let a = after.trim_start();
+            if b.ends_with("第") && (a.starts_with('季') || a.starts_with('期') || a.starts_with('部'))
+                || b.ends_with("season") || b.ends_with("第")
+                || a.starts_with("nd season") || a.starts_with("rd season")
+                || a.starts_with("st season") || a.starts_with("th season")
+            {
+                if let Ok(n) = chars[start..end].iter().collect::<String>().parse::<u32>()
+                    && (1..=99).contains(&n) { return Some(n); }
+            }
+        }
+    }
+    for (label, n) in [("第二季",2),("第三季",3),("第四季",4),("第五季",5),
+        ("第一季",1),("第二期",2),("第三期",3),("第四期",4)] {
+        if s.contains(label) { return Some(n); }
+    }
+    None
+}
+
+pub fn pick_anilist_ids_with_hint(body: &Value, query: &str, episode: usize, hint: &str) -> Option<AniListIds> {
     let media = body
         .get("data")?
         .get("Page")?
@@ -114,6 +149,20 @@ pub fn pick_anilist_ids(body: &Value, query: &str, episode: usize) -> Option<Ani
         }
 
         let mut score = title_score;
+        // The site may put the season only in its localized title while
+        // several AniList entries share the same native search title.
+        // Prefer an explicitly matching season, never a guessed season.
+        if let Some(wanted) = season_hint(hint) {
+            let candidate_season = item.get("title").and_then(|titles| {
+                ["native", "romaji", "english"].iter()
+                    .filter_map(|key| titles.get(*key).and_then(Value::as_str))
+                    .find_map(season_hint)
+            });
+            if let Some(actual) = candidate_season {
+                if actual != wanted { continue; }
+                score += 100;
+            }
+        }
         if mal_id.is_some() { score += 20; } else { score -= 5; }
         if let Some(episodes) = item.get("episodes").and_then(Value::as_u64) {
             if episodes >= episode as u64 { score += 10; } else { score -= 30; }
@@ -411,6 +460,17 @@ impl SkipCursor {
 mod tests {
     use super::*;
     use iris_plugin_sdk::serde_json::json;
+
+    #[test]
+    fn explicit_season_hint_disambiguates_shared_titles() {
+        let body = json!({"data":{"Page":{"media":[
+            {"id":1,"idMal":11,"episodes":12,"format":"TV","title":{"native":"同名作品","english":"Example Season 1"}},
+            {"id":2,"idMal":22,"episodes":12,"format":"TV","title":{"native":"同名作品","english":"Example Season 2"}}
+        ]}}});
+        assert!(pick_anilist_ids(&body, "同名作品", 1).is_none());
+        assert_eq!(pick_anilist_ids_with_hint(&body, "同名作品", 1, "同名作品第二季").unwrap().mal_id, Some(22));
+        assert_eq!(pick_anilist_ids_with_hint(&body, "同名作品", 1, "同名作品第一季").unwrap().mal_id, Some(11));
+    }
 
     const ANISKIP_OP_ONLY: &str = r#"{"found":true,"results":[{"interval":{"startTime":248.999,"endTime":337.212},"skipType":"op","skipId":"op","episodeLength":1420.109}]}"#;
     const ANISKIP_BOTH: &str = r#"{"found":true,"results":[{"interval":{"startTime":248.999,"endTime":337.212},"skipType":"op","skipId":"op","episodeLength":1420.109},{"interval":{"startTime":1330.372,"endTime":1419.67},"skipType":"ed","skipId":"ed","episodeLength":1420.109}]}"#;
