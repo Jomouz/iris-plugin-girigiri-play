@@ -51,6 +51,11 @@ const MAX_PENDING: usize = 8;
 /// Keep diagnostic output comfortably below host command argument quotas.
 const MAX_LOG_BYTES: usize = 220;
 const MAX_LOGS_PER_EVENT: usize = 4;
+/// Keep the in-memory AniList cache bounded for long playback sessions.
+const MAX_ANILIST_CACHE_ENTRIES: usize = 64;
+/// After HTTP 429, skip this many subsequent AniList lookups before probing again.
+/// This is request-count based because the host HTTP API does not expose a clock or Retry-After timer.
+const ANILIST_RATE_LIMIT_COOLDOWN: u8 = 3;
 
 #[derive(Clone, Copy, Default)]
 struct Caps {
@@ -101,6 +106,8 @@ struct ResolveJob {
     /// Title query for AniList (`vod_sub`, falling back to `vod_name`).
     title: String,
     vod_name: String,
+    /// Original title used as the stable cache key even while trying aliases.
+    primary_title: String,
     fallback_titles: Vec<String>,
     url: String,
     playlist: Vec<PlaylistEntry>,
@@ -135,7 +142,10 @@ pub struct GirigiriPlugin {
     jobs: BTreeMap<u64, ResolveJob>,
     next_job: u64,
     /// AniList title lookup results keyed by the exact search title.
+    /// `Some(ids)` is a hit; `None` is a definitive clean no-match for the primary title.
     ids_cache: BTreeMap<String, Option<skip::AniListIds>>,
+    /// Request-count cooldown after AniList rate limiting.
+    anilist_cooldown: u8,
     /// Final merged skip spans keyed by `(vod_id, source_index, episode_index)`.
     skip_cache: BTreeMap<(String, usize, usize), Vec<skip::SkipSpan>>,
     caps: Caps,
@@ -485,9 +495,14 @@ impl GirigiriPlugin {
                 self.debug(format!("job={job} AniList HTTP {status} candidates={candidates:?} graphql_error={graphql_error} ids={ids:?} titles={candidate_titles:?}"));
                 // Only cache a clean 200 response without GraphQL errors; transport
                 // failures and malformed bodies are retried next time.
-                let clean = parsed
-                    .as_ref()
-                    .is_some_and(|value| value.get("errors").is_none());
+                let clean = parsed.as_ref().is_some_and(|value| {
+                    value.get("errors").is_none()
+                        && value.pointer("/data/Page/media").and_then(Value::as_array).is_some()
+                });
+                if status == 429 {
+                    self.anilist_cooldown = self.anilist_cooldown.max(ANILIST_RATE_LIMIT_COOLDOWN);
+                    self.debug(format!("AniList rate limited; cooldown={} lookups", self.anilist_cooldown));
+                }
                 self.finish_anilist(host, job, ids, clean)
             }
             FetchPurpose::AniSkip { job } => {
@@ -643,6 +658,7 @@ impl GirigiriPlugin {
                 via_url,
                 title,
                 vod_name,
+                primary_title: title.clone(),
                 fallback_titles: Vec::new(),
                 url,
                 playlist,
@@ -665,6 +681,7 @@ impl GirigiriPlugin {
                 target,
                 via_url,
                 title: title.clone(),
+                primary_title: title.clone(),
                 fallback_titles: title_fallbacks(&title, &vod_name),
                 vod_name,
                 url,
@@ -690,9 +707,24 @@ impl GirigiriPlugin {
         if title.is_empty() || episode == 0 {
             return self.complete_job(job_id);
         }
-        if let Some(Some(ids)) = self.ids_cache.get(&title).copied() {
-            self.debug(format!("AniList cache query={:?} ids={:?}", title, ids));
-            return self.start_providers(host, job_id, Some(ids), episode);
+        if let Some(cached) = self.ids_cache.get(&title).copied() {
+            match cached {
+                Some(ids) => {
+                    self.debug(format!("AniList cache hit query={:?} ids={:?}", title, ids));
+                    return self.start_providers(host, job_id, Some(ids), episode);
+                }
+                None => {
+                    self.debug(format!("AniList negative cache hit query={:?}", title));
+                    self.mark_degraded(job_id);
+                    return self.complete_job(job_id);
+                }
+            }
+        }
+        if self.anilist_cooldown > 0 {
+            self.anilist_cooldown -= 1;
+            self.debug(format!("AniList cooldown; skip query={:?} remaining={}", title, self.anilist_cooldown));
+            self.mark_degraded(job_id);
+            return self.complete_job(job_id);
         }
         self.debug(format!("AniList search query={:?} episode={}", title, episode));
         let body = skip::anilist_query_body(&title);
@@ -742,10 +774,10 @@ impl GirigiriPlugin {
         ids: Option<skip::AniListIds>,
         cache: bool,
     ) -> Vec<HostCommand> {
-        let Some((title, episode)) = self
+        let Some((title, primary_title, episode)) = self
             .jobs
             .get(&job_id)
-            .map(|job| (job.title.clone(), job.target.episode_index + 1))
+            .map(|job| (job.title.clone(), job.primary_title.clone(), job.target.episode_index + 1))
         else {
             return Vec::new();
         };
@@ -766,13 +798,34 @@ impl GirigiriPlugin {
                 return self.begin_skip_lookup(host, job_id, &fallback, episode);
             }
         }
-        if cache && ids.is_some() {
-            self.ids_cache.insert(title, ids);
+        if cache && let Some(ids) = ids {
+            // Cache both the matched alias and the original GiriGiri title so a
+            // later episode does not repeat the same alias-search sequence.
+            self.insert_anilist_cache(title, Some(ids));
+            self.insert_anilist_cache(primary_title, Some(ids));
+        } else if cache {
+            // A clean, well-formed search with no match is a reusable negative
+            // result. Store it only under the primary title, after all aliases
+            // have been tried; transient HTTP failures are never cached.
+            self.insert_anilist_cache(primary_title, None);
+            self.mark_degraded(job_id);
         } else {
-            // Do not permanently cache a failed match or an empty skip result.
             self.mark_degraded(job_id);
         }
         self.start_providers(host, job_id, ids, episode)
+    }
+
+    fn insert_anilist_cache(&mut self, title: String, ids: Option<skip::AniListIds>) {
+        if !self.ids_cache.contains_key(&title)
+            && self.ids_cache.len() >= MAX_ANILIST_CACHE_ENTRIES
+        {
+            // BTreeMap has no insertion-order eviction; remove a deterministic
+            // oldest-by-key entry to keep memory bounded without extra machinery.
+            if let Some(key) = self.ids_cache.keys().next().cloned() {
+                self.ids_cache.remove(&key);
+            }
+        }
+        self.ids_cache.insert(title, ids);
     }
 
     /// Launch AniSkip and TheIntroDB in parallel. Either may be unavailable; a job
