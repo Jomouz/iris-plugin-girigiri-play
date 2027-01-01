@@ -724,7 +724,8 @@ impl GirigiriPlugin {
         if title.is_empty() || episode == 0 {
             return self.complete_job(job_id);
         }
-        if let Some(cached) = self.ids_cache.get(&title).copied() {
+        let cache_key = self.jobs.get(&job_id).map(|job| format!("{}\0{}", job.vod_name, title)).unwrap_or_else(|| title.clone());
+        if let Some(cached) = self.ids_cache.get(&cache_key).copied() {
             match cached {
                 Some(ids) => {
                     self.debug(format!("AniList cache hit query={:?} ids={:?}", title, ids));
@@ -818,8 +819,9 @@ impl GirigiriPlugin {
         if cache && let Some(ids) = ids {
             // Cache both the matched alias and the original GiriGiri title so a
             // later episode does not repeat the same alias-search sequence.
-            self.insert_anilist_cache(title, Some(ids));
-            self.insert_anilist_cache(primary_title, Some(ids));
+            let vod_name = self.jobs.get(&job_id).map(|job| job.vod_name.clone()).unwrap_or_default();
+            self.insert_anilist_cache(format!("{vod_name}\0{title}"), Some(ids));
+            self.insert_anilist_cache(format!("{vod_name}\0{primary_title}"), Some(ids));
         } else if cache {
             // A clean, well-formed search with no match is a reusable negative
             // result. Store it only under the primary title, after all aliases
